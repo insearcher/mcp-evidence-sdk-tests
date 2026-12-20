@@ -41,7 +41,8 @@ export function ticketServer({ observerKey = Key.generate("tickets-observer-1", 
         return { content: [{ type: "text", text: `ticket ${ticket_id} is now ${status}` }] };
       });
     mcp.registerTool("validate_only",
-      { description: "Check a ticket id without changing anything.", inputSchema: z.object({ ticket_id: z.string() }) },
+      { description: "Check a ticket id without changing anything.", inputSchema: z.object({ ticket_id: z.string() }),
+        annotations: { readOnlyHint: true } },
       async ({ ticket_id }) => ({ content: [{ type: "text", text: ticket_id in tickets ? "valid" : "unknown" }] }));
     return mcp;
   };

@@ -95,7 +95,7 @@ if (supportsStatements(client)) {
 
 **Checking a statement.** `checkStatement` follows the proposal's four steps:
 1. `invocation` equals the id sent;
-2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent;
+2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent. A statement with `args_unbound: "non_ijson_number"` instead, for arguments that do hold a number outside I-JSON, leaves the binding not established (`argumentsBound: false`), never a mismatch. If the arguments sent hold no such number, the server received other arguments;
 3. the key is in the set, declares the same `alg`, has `observer`, is not revoked, is inside its `nbf`–`exp` window at the statement's `t`, and the signature verifies;
 4. the disposition and count are well formed.
 
@@ -104,7 +104,7 @@ A statement that fails any step is not evidence, and the gateway records why in 
 **AMEP evaluation.** The reference `Gateway` also signs an AMEP invocation for each call and keeps the accepted statements as an AMEP 0.3 packet, so `gw.evaluate()` returns AMEP's verdict.
 - A statement whose arguments differ from those sent is not evidence of the outcome. It does go into the packet, because AMEP reads it as `violated` (I2): the call was changed in transit (vector `arguments-rewritten-in-transit`).
 - Revision 0.5 carries no per-effect receipts, so a `completed` call is `unresolved` (I7) in AMEP. The statement shows the call ran, not what it did.
-- A verified `not_executed` statement is `preserved`.
+- A verified `not_executed` statement is `preserved`. A `completed` statement with 0 effects says the call ran, so the invocation's declared effect, with no receipt, stays `unresolved` (I7).
 
 **Recovery.** After a lost response, the gateway reads the statement with `resources/read` at the server's `receiptRecovery` URI, with `{invocation}` replaced by the URL-encoded id. The resource body is `{"call_statement": {...}}`. The outcome is **not established** when the statement can't be recovered:
 - the server doesn't advertise `receiptRecovery` (no read is attempted);
@@ -115,11 +115,17 @@ Not established is never evidence that the call did not run, nor that it did.
 
 ## When "nothing was executed" is signed
 
-The SDK turns a thrown tool error into an error result before middleware sees it. So the extension signs `not_executed` only when that's known:
-- **A normal result with no effect recorded:** signed `not_executed`.
+`not_executed` is signed only when the server knows the tool did not run. A tool that ran and forgot `recordEffect` must never get a signed claim that nothing ran (the same premature-closure class as the Tasks finding below).
 - **The tool threw `NotExecuted` before acting:** signed `not_executed`.
-- **An error result with nothing recorded:** the tool may have acted without recording it. The outcome is unknown, so **no statement is signed or stored**, and the client finds the outcome not established.
+- **A normal result with no effect recorded, from a tool the server knows has none:** signed `completed` with `effect_count` 0. The server knows it when the tool is registered with MCP's `readOnlyHint: true` annotation, or when the tool called `recordNoEffect()` during the call.
+- **A normal result with no effect recorded, and nothing known:** the tool may have acted without recording it. The outcome is unknown, so **no statement is signed or stored**.
+- **An error result with nothing recorded:** the same. The SDK turns a thrown tool error into an error result before middleware sees it, so the client finds the outcome not established.
 - **Effects recorded, then an error:** `failed_after_effects`, with the count.
+- **Effects recorded in a call that also called `recordNoEffect()`:** a tool bug. The effects are signed, and the `report` option (default `console.warn`) is told.
+
+## Arguments with numbers outside I-JSON
+
+A number beyond ±(2^53 − 1), or one that isn't finite (`1e400`), canonicalizes differently across implementations (spec 12.1, "Number range"), so no digest over it can be shared. The extension never fails the call for it: the statement carries `args_unbound: "non_ijson_number"` instead of `args_digest`, and the gateway's own invocation leaves `args_digest` out too (`test/no-effects-and-numbers.test.mjs`).
 
 ## Calls run as tasks
 
@@ -172,9 +178,10 @@ The prototype (`prototypes/mcp-amep-evidence-ts`) wrapped each tool handler, so 
 npm test
 ```
 
-There are 68 tests. They run real MCP sessions on both protocol eras (`initialize`, and `2026-07-28` with `server/discover`), over in-memory, HTTP and stdio transports. They cover:
+There are 93 tests. They run real MCP sessions on both protocol eras (`initialize`, and `2026-07-28` with `server/discover`), over in-memory, HTTP and stdio transports. They cover:
 - the key set and each step of checking a statement, including an ML-DSA-65 statement, which is not evidence;
 - recovery and the cases where it fails;
+- when a call with no effect recorded is signed (`readOnlyHint`, `recordNoEffect()`, a refusal, or nothing), and arguments holding a number outside I-JSON (`args_unbound`);
 - calls run as tasks: the statement at the terminal status, `task` inside the signature, recovery after the task, one task per invocation (including concurrent repeats), and a repeat with other arguments rejected (`test/tasks.test.mjs`, which drives the middleware directly, since the SDK runs no tasks itself);
 - a cross-check of the verdicts against AMEP's Python verifier.
 

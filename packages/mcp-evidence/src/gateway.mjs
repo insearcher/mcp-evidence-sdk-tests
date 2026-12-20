@@ -10,7 +10,9 @@
 // the check records "unsupported algorithm" and the call's outcome is not established, as if no statement had come.
 import { Key, keyset, sdk, sigOk, verifyPacket, parseStrict } from "@stafordtituss/amep";
 import { ed25519StrictOk } from "@stafordtituss/amep/core";
-import { INVOCATION_ID_KEY, CALL_STATEMENT_KEY, DISPOSITIONS, newInvocationId, statementSettings } from "./extension.mjs";
+import {
+  INVOCATION_ID_KEY, CALL_STATEMENT_KEY, DISPOSITIONS, NON_IJSON_NUMBER, hasNonIJsonNumber, newInvocationId, statementSettings,
+} from "./extension.mjs";
 import { ED25519, SUPPORTED_ALGS, keySetFromJwks } from "./keys.mjs";
 
 /** The outcome of a call for which no statement was accepted. */
@@ -35,7 +37,13 @@ const fail = (step, reason) => ({ evidence: false, step, reason });
 
 /**
  * Check a call statement in the proposal's four steps ("Checking a Statement"). Returns
- * `{ evidence: true, disposition, effectCount }`, or `{ evidence: false, step, reason }` saying why it is not evidence.
+ * `{ evidence: true, disposition, effectCount, argumentsBound }`, or `{ evidence: false, step, reason }` saying why it
+ * is not evidence.
+ *
+ * `argumentsBound` is false when the statement carries `args_unbound: "non_ijson_number"` instead of `args_digest`
+ * and the arguments this client sent do hold such a number: the binding to the arguments is not established, which
+ * is never a mismatch. If the arguments sent hold no such number, the server received other arguments, so it fails
+ * step 2 like a digest that differs.
  *
  * @param {object} statement  the statement as received
  * @param {object} o
@@ -44,14 +52,22 @@ const fail = (step, reason) => ({ evidence: false, step, reason });
  * @param {string} [o.argsDigest]  or their digest, already computed
  * @param {object} o.keys          the server's key set (from fetchKeySet), indexed by kid
  */
-export function checkStatement(statement, { invocationId, args, argsDigest = sdk.argsDigest(args ?? {}), keys }) {
+export function checkStatement(statement, { invocationId, args, argsDigest, keys }) {
   const s = statement;
   if (!s || typeof s !== "object" || Array.isArray(s) || s.kind !== "call_statement" || !s.proof || typeof s.proof !== "object")
     return fail(0, "malformed statement");
+  if ("args_unbound" in s && (s.args_unbound !== NON_IJSON_NUMBER || "args_digest" in s)) return fail(0, "malformed statement");
   // 1. It is for this call.
   if (s.invocation !== invocationId) return fail(1, "bound to another invocation");
   // 2. It is for these arguments.
-  if (s.args_digest !== argsDigest) return fail(2, "arguments differ from those sent (args_digest)");
+  const sentUnbound = argsDigest === undefined && hasNonIJsonNumber(args ?? {});
+  let argumentsBound = true;
+  if ("args_unbound" in s) {
+    if (argsDigest !== undefined || !sentUnbound) return fail(2, "arguments differ from those sent (args_unbound)");
+    argumentsBound = false;
+  } else if (sentUnbound || s.args_digest !== (argsDigest ?? sdk.argsDigest(args ?? {}))) {
+    return fail(2, "arguments differ from those sent (args_digest)");
+  }
   // 3. It is signed by a usable observer key of the server, with the algorithm that key declares.
   const key = keys?.[s.proof.kid];
   const alg = s.proof.alg;
@@ -72,7 +88,7 @@ export function checkStatement(statement, { invocationId, args, argsDigest = sdk
   if (!DISPOSITIONS.includes(s.disposition)) return fail(4, `unknown disposition ${s.disposition}`);
   if (!Number.isSafeInteger(s.effect_count) || s.effect_count < 0) return fail(4, "effect_count is not a non-negative integer");
   if (s.disposition === "not_executed" && s.effect_count !== 0) return fail(4, "not_executed with a non-zero effect_count");
-  return { evidence: true, disposition: s.disposition, effectCount: s.effect_count };
+  return { evidence: true, disposition: s.disposition, effectCount: s.effect_count, argumentsBound };
 }
 
 export class Gateway {
@@ -121,7 +137,9 @@ export class Gateway {
   async call(name, args, { action, resource, effect }) {
     const id = newInvocationId();
     const inv = this.host.sign(sdk.invocation(id, "m-1", "a-1", Math.floor(Date.now() / 1000), action, resource, effect,
-      { actor: this.actor, argsDigest: sdk.argsDigest(args) }), { v: 2 });
+      // Arguments holding a number outside I-JSON have no digest every verifier agrees on (spec 12.1): the
+      // invocation leaves args_digest out rather than fail the call, so the binding is not established.
+      { actor: this.actor, argsDigest: hasNonIJsonNumber(args ?? {}) ? undefined : sdk.argsDigest(args) }), { v: 2 });
     this.invocations.push(inv);
     this.args.set(id, args);
     this.lastInvocationId = id;
@@ -172,7 +190,8 @@ export class Gateway {
     const check = checkStatement(statement, { invocationId, args: this.args.get(invocationId), keys: this.serverKeys });
     if (check.evidence) {
       if (!this.statements.some(s => s.id === statement.id)) this.statements.push(statement);
-      this.outcomes.set(invocationId, { established: true, disposition: check.disposition, effectCount: check.effectCount });
+      this.outcomes.set(invocationId, { established: true, disposition: check.disposition, effectCount: check.effectCount,
+        ...(check.argumentsBound ? {} : { argumentsBound: false }) });
       return true;
     }
     this.rejected.push({ statement, reason: check.reason });
@@ -181,6 +200,7 @@ export class Gateway {
     // outcome. It is still evidence that the call was changed in transit: AMEP (spec 5.14, rule 3, and the vector
     // arguments-rewritten-in-transit) reads it as violated (I2), so it goes into the packet.
     if (check.step === 2 && !this.statements.some(s => s.id === statement.id) &&
+        "args_digest" in statement &&
         checkStatement(statement, { invocationId, argsDigest: statement.args_digest, keys: this.serverKeys }).evidence)
       this.statements.push(statement);
     return false;

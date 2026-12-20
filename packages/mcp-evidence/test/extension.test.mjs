@@ -115,14 +115,16 @@ for (const era of ["legacy", "modern"]) {
       assert.deepEqual(verdictOf(gw), ["unresolved", "I7"]);
     });
 
-    test("a tool that executes nothing gets a signed not_executed statement, and AMEP finds it preserved", async () => {
+    // AMEP reads only a not_executed statement as "did not run" (spec 5.14). A completed statement with 0 effects says the
+    // call ran, so the invocation's declared effect, with no receipt, stays unresolved rather than preserved.
+    test("a read-only tool (readOnlyHint) that executes nothing gets a signed completed statement with 0 effects", async () => {
       const { factory, observerKey } = ticketServer();
       const client = await connect(factory, { era });
       const gw = new Gateway(client, observerKeys(observerKey));
       await gw.call("validate_only", { ticket_id: "4821" }, { action: "saas.read", resource: "tickets:issue/4821", effect: "read" });
       await client.close();
-      assert.deepEqual(gw.outcome(gw.lastInvocationId), { established: true, disposition: "not_executed", effectCount: 0 });
-      assert.deepEqual(verdictOf(gw), ["preserved", "-"]);
+      assert.deepEqual(gw.outcome(gw.lastInvocationId), { established: true, disposition: "completed", effectCount: 0 });
+      assert.deepEqual(verdictOf(gw), ["unresolved", "I7"]);
     });
 
     test("a client that did not opt in gets no statement; the outcome is not established", async () => {

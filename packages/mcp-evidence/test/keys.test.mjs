@@ -68,7 +68,7 @@ describe("JWK Set (RFC 7517, RFC 8037)", () => {
 describe("checking a statement, step 3: the key", () => {
   test("a statement signed by a usable observer key, inside its window, is evidence", () => {
     assert.deepEqual(check(statement(), observerKeys(observer, { nbf: T, exp: T + 1 })),
-      { evidence: true, disposition: "completed", effectCount: 1 });
+      { evidence: true, disposition: "completed", effectCount: 1, argumentsBound: true });
   });
 
   test("outside the key's nbf-exp window at the statement's t: not evidence (nbf inclusive, exp exclusive)", () => {

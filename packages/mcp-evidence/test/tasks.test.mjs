@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Key, keyset, sigOk } from "@stafordtituss/amep";
-import { amepEvidence, recordEffect, NotExecuted, EXTENSION_ID, INVOCATION_ID_KEY, CALL_STATEMENT_KEY, REVISION, newInvocationId }
+import { amepEvidence, recordEffect, recordNoEffect, NotExecuted, EXTENSION_ID, INVOCATION_ID_KEY, CALL_STATEMENT_KEY, REVISION, newInvocationId }
   from "../src/extension.mjs";
 
 function harness() {
@@ -55,10 +55,10 @@ test("the statement outlives the task: recoverable by invocation id", async () =
   const h = harness();
   const id = newInvocationId();
   const { task } = await h.call(id, { ticket_id: "4821" });
-  await h.ext.runTask(task.taskId, async () => ({ content: [] }));
+  await h.ext.runTask(task.taskId, async () => { recordNoEffect(); return { content: [] }; });
   const stored = await h.ext.store.get(id);
   assert.equal(stored.task, task.taskId);
-  assert.equal(stored.disposition, "not_executed");
+  assert.deepEqual([stored.disposition, stored.effect_count], ["completed", 0]);
 });
 
 test("a repeated invocation id returns the existing task and never creates a second one", async () => {
@@ -112,7 +112,7 @@ test("a direct call (no task) never carries task, and repeats are not deduplicat
   const h = harness();
   const id = newInvocationId();
   let runs = 0;
-  const direct = async () => { runs++; return { content: [] }; };
+  const direct = async () => { runs++; recordNoEffect(); return { content: [] }; };
   const r = await h.call(id, { ticket_id: "4821" }, direct, null);
   await h.call(id, { ticket_id: "4821" }, direct, null);
   assert.equal("task" in r._meta[CALL_STATEMENT_KEY], false);
