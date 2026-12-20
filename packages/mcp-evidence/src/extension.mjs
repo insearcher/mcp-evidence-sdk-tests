@@ -162,7 +162,7 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
   // task id -> the call that created it, until the task's statement is signed.
   const accepted = new Map(), pending = new Map();
   // Signs and stores one statement, or returns undefined when the outcome is unknown (proposal, requirement 2).
-  const mint = async (invocationId, argsDigest, call, result, taskId) => {
+  const mint = async (invocationId, argsDigest, call, result, taskId, { persist = true } = {}) => {
     const count = call.effects.length;
     const failed = result?.isError === true;
     // "No effect recorded" means "no effect occurred" only for a normal result, or a refusal before acting.
@@ -174,7 +174,7 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
       disposition, count, Math.floor(Date.now() / 1000), { argsDigest });
     if (taskId !== undefined) body.task = taskId;   // inside the signature: a statement for one task can't serve another
     const statement = observerKey.sign(body, { v: 2 });
-    await store.put(invocationId, statement);   // persisted before the result leaves the server
+    if (persist) await store.put(invocationId, statement);   // persisted before the result leaves the server
     return statement;
   };
   const withStatement = (result, statement) =>
@@ -191,8 +191,14 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
      * `recordEffect`. A thrown `NotExecuted` ends the task as not executed; any other throw (a failure or a
      * cancellation whose effects aren't known) ends it as an error result with no statement. Returns the final
      * CallToolResult, with the statement in its `_meta` when one was signed: the result `tasks/result` returns.
+     *
+     * Pass `complete` (for SDK 2.6, `final => handle.complete(final)`) and runTask records the terminal status first
+     * and makes the statement recoverable only after that resolves, so `resources/read` never returns a completed
+     * statement for a task that `tasks/get` still reports as working (proposal, Composition with Tasks, item 2). If
+     * `complete` throws, the statement is not stored and the error propagates: the task did not reach a terminal
+     * status. Without `complete`, the statement is stored before runTask returns, as before.
      */
-    async runTask(taskId, work) {
+    async runTask(taskId, work, { complete } = {}) {
       // The call that created the task. A tool handler that starts the work itself, before it returns the task
       // handle (the SDK 2.6 pattern), runs inside that call, so it is the call in progress; a runner that starts the
       // work later finds it in `pending`, where the middleware put it when the handle came back.
@@ -200,7 +206,11 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
       const created = typeof current?.invocationId === "string"
         ? { invocationId: current.invocationId, argsDigest: current.argsDigest, creator: current }
         : pending.get(taskId);
-      if (!created) return work();
+      if (!created) {
+        const plain = await work();
+        if (complete) await complete(plain);
+        return plain;
+      }
       created.creator.ranTask = taskId;   // the middleware then doesn't park the task in `pending`
       const call = { effects: [], refused: false };
       let result;
@@ -209,7 +219,13 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
       pending.delete(taskId);
       // Effects the handler recorded before it handed back the task belong to this call too.
       call.effects = [...created.creator.effects, ...call.effects];
-      return withStatement(result, await mint(created.invocationId, created.argsDigest, call, result, taskId));
+      const statement = await mint(created.invocationId, created.argsDigest, call, result, taskId, { persist: !complete });
+      const final = withStatement(result, statement);
+      if (complete) {
+        await complete(final);   // the task store records the terminal status first
+        if (statement) await store.put(created.invocationId, statement);   // only then is the statement recoverable
+      }
+      return final;
     },
     setup(ctx) {
       ctx.capability(settings);

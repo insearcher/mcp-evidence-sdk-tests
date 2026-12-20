@@ -141,12 +141,12 @@ mcp.registerTool("update_ticket", { inputSchema }, async (input, ctx) => {
   void evidence.runTask(task.taskId, async () => {
     recordEffect("saas.update", "tickets:issue/4821", "write_shared");
     return { content: [{ type: "text", text: "closed" }] };
-  }).then(final => handle.complete(final));
+  }, { complete: final => handle.complete(final) });
   return task;
 });
 ```
 
-A runner that starts the work later, after the handle came back, calls `runTask` the same way. Effects the handler recorded before handing back the task count in the task's statement. A thrown `NotExecuted` ends the task as `not_executed`. Any other throw, such as a failure or a cancellation whose effects aren't known, ends it with no statement, as for direct calls. If the server answers directly instead of creating a task, the call is signed like any direct call, without `task`.
+Pass `complete` so the task store records the terminal status before the statement becomes recoverable: otherwise `resources/read` could return a completed statement while `tasks/get` still says working (found by Maxim Frolov's second run). A runner that starts the work later, after the handle came back, calls `runTask` the same way. Effects the handler recorded before handing back the task count in the task's statement. A thrown `NotExecuted` ends the task as `not_executed`. Any other throw, such as a failure or a cancellation whose effects aren't known, ends it with no statement, as for direct calls. If the server answers directly instead of creating a task, the call is signed like any direct call, without `task`.
 
 Found by Maxim Frolov running this extension on SDK 2.6.0 (agents-ig#31). The middleware didn't recognise the flat handle, so it signed `not_executed` on each creation response while the task was still working, and didn't deduplicate a repeated invocation id. `test/tasks-sdk26.test.mjs` reproduces that run.
 

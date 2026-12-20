@@ -140,3 +140,39 @@ test("a call declaring the Tasks extension that the server runs directly is sign
   assert.equal(s.disposition, "completed");
   assert.equal("task" in s, false);
 });
+
+// From Maxim Frolov's second run (agents-ig#31): with the README's pattern, runTask resolved and stored the statement
+// before handle.complete(final) ran, so resources/read returned a completed statement while tasks/get said working.
+test("with complete, the statement is recoverable only after the task store records completion", async () => {
+  const h = harness();
+  const id = newInvocationId();
+  let release, status = "working";
+  const paused = new Promise(r => { release = r; });
+  let run;
+  await h.call(id, { by: 1 }, async () => {
+    run = h.ext.runTask("task-c", async () => {
+      recordEffect("counter.increment", "counter:main", "write_shared");
+      return { content: [] };
+    }, { complete: async final => { await paused; status = "completed"; } });
+    return { resultType: "task", taskId: "task-c", status: "working", createdAt: "x", lastUpdatedAt: "x", ttlMs: null };
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(status, "working");
+  assert.equal(await h.ext.store.get(id), undefined, "nothing to recover while the task store still says working");
+  release();
+  const final = await run;
+  assert.equal(status, "completed");
+  assert.deepEqual(await h.ext.store.get(id), final._meta[CALL_STATEMENT_KEY]);
+});
+
+test("if recording completion fails, the statement is not stored", async () => {
+  const h = harness();
+  const id = newInvocationId();
+  let run;
+  await h.call(id, { by: 1 }, async () => {
+    run = h.ext.runTask("task-f", async () => ({ content: [] }), { complete: async () => { throw new Error("store down"); } });
+    return { resultType: "task", taskId: "task-f", status: "working", createdAt: "x", lastUpdatedAt: "x", ttlMs: null };
+  });
+  await assert.rejects(run, /store down/);
+  assert.equal(await h.ext.store.get(id), undefined);
+});
