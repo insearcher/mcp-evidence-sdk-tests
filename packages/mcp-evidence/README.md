@@ -95,9 +95,9 @@ if (supportsStatements(client)) {
 
 **Checking a statement.** `checkStatement` follows the proposal's four steps:
 1. `invocation` equals the id sent;
-2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent. A statement with `args_unbound: "non_ijson_number"` instead, for arguments that do hold a number outside I-JSON, leaves the binding not established (`argumentsBound: false`), never a mismatch. If the arguments sent hold no such number, the server received other arguments;
+2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent. A statement with `args_unbound: "non_ijson_number"` instead, for arguments that hold numbers outside I-JSON at exactly the paths in `args_unbound_paths`, leaves the binding not established (`argumentsBound: false`, with `argsUnboundPaths`), never a mismatch. If the arguments sent hold no such number, or hold them at other paths, the server received other arguments;
 3. the key is in the set, declares the same `alg`, has `observer`, is not revoked, is inside its `nbf`–`exp` window at the statement's `t`, and the signature verifies;
-4. the disposition and count are well formed.
+4. the disposition and count are well formed, and `effects_basis` is present exactly for `completed` with 0, with a known value; otherwise the statement is malformed. The result carries it as `effectsBasis`, so a completed/0 outcome is never read without its source.
 
 A statement that fails any step is not evidence, and the gateway records why in `gw.rejected` and `gw.outcome(id)`.
 
@@ -117,15 +117,17 @@ Not established is never evidence that the call did not run, nor that it did.
 
 `not_executed` is signed only when the server knows the tool did not run. A tool that ran and forgot `recordEffect` must never get a signed claim that nothing ran (the same premature-closure class as the Tasks finding below).
 - **The tool threw `NotExecuted` before acting:** signed `not_executed`.
-- **A normal result with no effect recorded, from a tool the server knows has none:** signed `completed` with `effect_count` 0. The server knows it when the tool is registered with MCP's `readOnlyHint: true` annotation, or when the tool called `recordNoEffect()` during the call.
-- **A normal result with no effect recorded, and nothing known:** the tool may have acted without recording it. The outcome is unknown, so **no statement is signed or stored**.
+- **A normal result with no effect recorded, from a tool the server knows has none:** signed `completed` with `effect_count` 0. The statement says how the server knows, in `effects_basis`, inside the signature: `tool_affirmed` when the tool called `recordNoEffect()` during the call, else `declared_readonly` when it is registered with MCP's `readOnlyHint: true` annotation. Neither is proof that nothing happened; `ledger_observed`, an effect ledger independent of the tool, would be, and this package has none, so it never signs it. The gateway reports the basis as `effectsBasis` in `gw.outcome(id)`.
+- **A normal result with no effect recorded, and nothing known:** the tool may have acted without recording it. The outcome is unknown, so **no statement is signed or stored**, and the gateway grades the call unattested (`reason: "no statement returned: unattested"`), never `not_executed`.
 - **An error result with nothing recorded:** the same. The SDK turns a thrown tool error into an error result before middleware sees it, so the client finds the outcome not established.
 - **Effects recorded, then an error:** `failed_after_effects`, with the count.
 - **Effects recorded in a call that also called `recordNoEffect()`:** a tool bug. The effects are signed, and the `report` option (default `console.warn`) is told.
 
 ## Arguments with numbers outside I-JSON
 
-A number beyond ±(2^53 − 1), or one that isn't finite (`1e400`), canonicalizes differently across implementations (spec 12.1, "Number range"), so no digest over it can be shared. The extension never fails the call for it: the statement carries `args_unbound: "non_ijson_number"` instead of `args_digest`, and the gateway's own invocation leaves `args_digest` out too (`test/no-effects-and-numbers.test.mjs`).
+A number beyond ±(2^53 − 1), or one that isn't finite (`1e400`), canonicalizes differently across implementations (spec 12.1, "Number range"), so no digest over it can be shared. `1e400` is the worst case: JavaScript parses it to `Infinity`, and `JSON.stringify` writes that as `null`, so a careless pipeline changes its type, not only its precision. The extension never fails the call for it: the statement carries `args_unbound: "non_ijson_number"` instead of `args_digest`, with `args_unbound_paths`, the JSON Pointer (RFC 6901) of each such number, sorted by UTF-16 code units and never its value, and the gateway's own invocation leaves `args_digest` out too (`test/no-effects-and-numbers.test.mjs`).
+
+The gateway, holding the arguments it sent, accepts the unbound statement only when its own numbers outside I-JSON are at exactly those paths. A hop that moved one, or added one at a new path, fails step 2 as a rewrite. A third party holding only the statement can't verify that: for it, no binding was established, for a reason the signer asserts. `effects_basis`, `args_unbound_paths` and the unattested grade were suggested by Brandon (Voicescape) in review of the proposal.
 
 ## Calls run as tasks
 
@@ -178,10 +180,10 @@ The prototype (`prototypes/mcp-amep-evidence-ts`) wrapped each tool handler, so 
 npm test
 ```
 
-There are 93 tests. They run real MCP sessions on both protocol eras (`initialize`, and `2026-07-28` with `server/discover`), over in-memory, HTTP and stdio transports. They cover:
+There are 101 tests. They run real MCP sessions on both protocol eras (`initialize`, and `2026-07-28` with `server/discover`), over in-memory, HTTP and stdio transports. They cover:
 - the key set and each step of checking a statement, including an ML-DSA-65 statement, which is not evidence;
 - recovery and the cases where it fails;
-- when a call with no effect recorded is signed (`readOnlyHint`, `recordNoEffect()`, a refusal, or nothing), and arguments holding a number outside I-JSON (`args_unbound`);
+- when a call with no effect recorded is signed (`readOnlyHint`, `recordNoEffect()`, a refusal, or nothing) and its `effects_basis`, and arguments holding a number outside I-JSON (`args_unbound`, `args_unbound_paths`, and a rewrite that moves a big number);
 - calls run as tasks: the statement at the terminal status, `task` inside the signature, recovery after the task, one task per invocation (including concurrent repeats), and a repeat with other arguments rejected (`test/tasks.test.mjs`, which drives the middleware directly, since the SDK runs no tasks itself);
 - a cross-check of the verdicts against AMEP's Python verifier.
 

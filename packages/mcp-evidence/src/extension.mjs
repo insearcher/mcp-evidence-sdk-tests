@@ -8,12 +8,14 @@
 //   1. digests the arguments exactly as the client sent them (the raw request, before schema validation). Arguments
 //      holding a number outside I-JSON (beyond +/-(2^53 - 1), or not finite) can't be digested the same way by every
 //      implementation (AMEP spec 12.1, "Number range"): the statement then carries `args_unbound: "non_ijson_number"`
-//      instead of `args_digest`, and the call is never failed for it;
+//      instead of `args_digest`, with `args_unbound_paths`, the JSON Pointer of each such number (never its value),
+//      and the call is never failed for it;
 //   2. signs one call statement (AMEP spec 5.14): whether the call ran, how many effects it had, and that digest.
 //      "Nothing was executed" (not_executed) is signed only when the server knows the tool did not run: it refused
 //      before acting by throwing `NotExecuted`. A normal result with no effect recorded is `completed` with
-//      `effect_count` 0 only when the server knows the tool has no effects: the tool is registered with
-//      `readOnlyHint: true`, or it called `recordNoEffect()` during the call. Otherwise "nothing recorded" may mean
+//      `effect_count` 0 only when the server knows the tool has no effects, and `effects_basis` says how it knows:
+//      `tool_affirmed` when the tool called `recordNoEffect()` during the call, else `declared_readonly` when it is
+//      registered with `readOnlyHint: true`. Neither is proof that nothing happened. Otherwise "nothing recorded" may mean
 //      "forgot to record", so the outcome is unknown and no statement is signed, as for an error result with nothing
 //      recorded (the SDK turns thrown errors into error results before middleware sees them);
 //   3. stores the statement before the result is returned, so a client whose response was lost can fetch it with
@@ -101,9 +103,56 @@ export function hasNonIJsonNumber(v) {
   return (Array.isArray(v) ? v : Object.values(v)).some(hasNonIJsonNumber);
 }
 
-/** How a statement binds a call's arguments: `{ argsDigest }`, or `{ argsUnbound }` when no digest can be shared. */
-export const argsBinding = args =>
-  hasNonIJsonNumber(args ?? {}) ? { argsUnbound: NON_IJSON_NUMBER } : { argsDigest: sdk.argsDigest(args ?? {}) };
+/** One reference token of a JSON Pointer (RFC 6901): "~" is written "~0" and "/" is written "~1". */
+const pointerToken = k => String(k).replaceAll("~", "~0").replaceAll("/", "~1");
+
+/** Sorts strings by UTF-16 code units, as JCS sorts member names: every implementation gets the same order. */
+export const byCodeUnits = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * `args_unbound_paths`: the JSON Pointers (RFC 6901) of every number outside I-JSON in a parsed JSON value, sorted by
+ * UTF-16 code units and never the numbers themselves. Member names are used exactly as they arrived, never normalized,
+ * so the caller can recompute the same paths from the arguments it sent. `{ n: 2 ** 60, a: [1, 1e400] }` gives
+ * `["/a/1", "/n"]`.
+ */
+export function nonIJsonPaths(v, at = "", out = []) {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v) || Math.abs(v) > Number.MAX_SAFE_INTEGER) out.push(at);
+  } else if (Array.isArray(v)) {
+    v.forEach((x, i) => nonIJsonPaths(x, `${at}/${i}`, out));
+  } else if (v !== null && typeof v === "object") {
+    for (const [k, x] of Object.entries(v)) nonIJsonPaths(x, `${at}/${pointerToken(k)}`, out);
+  }
+  return at === "" ? out.sort(byCodeUnits) : out;
+}
+
+/** True for a JSON Pointer (RFC 6901) to a member or element: "" or "/"-separated tokens, "~" only as "~0" or "~1". */
+export const isJsonPointer = p => typeof p === "string" && /^(?:\/(?:[^~/]|~[01])*)*$/u.test(p);
+
+/**
+ * True for a well-formed `args_unbound_paths`: a non-empty array of distinct JSON Pointers to members or elements
+ * (never the root, which is the arguments object), sorted by UTF-16 code units.
+ */
+export const isUnboundPaths = v => Array.isArray(v) && v.length > 0 &&
+  v.every((p, i) => isJsonPointer(p) && p !== "" && (i === 0 || byCodeUnits(v[i - 1], p) < 0));
+
+/**
+ * How a statement binds a call's arguments: `{ argsDigest }`, or `{ argsUnbound, argsUnboundPaths }` when no digest
+ * can be shared, with the JSON Pointer of each number outside I-JSON.
+ */
+export function argsBinding(args) {
+  const paths = nonIJsonPaths(args ?? {});
+  return paths.length ? { argsUnbound: NON_IJSON_NUMBER, argsUnboundPaths: paths } : { argsDigest: sdk.argsDigest(args ?? {}) };
+}
+
+/**
+ * `effects_basis`, on a statement that says `completed` with `effect_count` 0: how the server knows there were no
+ * effects. Only `ledger_observed` is proof that none happened; the other two are claims by the server or the tool.
+ *   declared_readonly  the tool is registered with MCP's `readOnlyHint: true`: a declaration, made at registration
+ *   tool_affirmed      the tool affirmed during the call that it had none (`recordNoEffect()`): the tool's own word
+ *   ledger_observed    an effect ledger independent of the tool observed none (this implementation never signs it)
+ */
+export const EFFECTS_BASES = ["declared_readonly", "tool_affirmed", "ledger_observed"];
 
 /** A call in progress. `readOnly`: the tool is registered with `readOnlyHint: true`. */
 const newCall = (tool, readOnly, extra = {}) => ({ tool, readOnly, effects: [], refused: false, noEffect: false, ...extra });
@@ -113,8 +162,10 @@ const newCall = (tool, readOnly, extra = {}) => ({ tool, readOnly, effects: [], 
  * - Effects recorded: `completed`, or `failed_after_effects` for an error result, with their count.
  * - Nothing recorded and the tool refused before acting (`NotExecuted`): `not_executed`. Only a refusal is signed
  *   as "nothing ran": a tool that ran and forgot `recordEffect` must never get a signed claim that nothing ran.
- * - Nothing recorded, a normal result, and the server knows the tool has no effects (`readOnlyHint: true`, or
- *   `recordNoEffect()` during the call): `completed` with 0.
+ * - Nothing recorded, a normal result, and the server knows the tool has no effects: `completed` with 0, and
+ *   `effectsBasis` says how it knows. `tool_affirmed` when the tool called `recordNoEffect()` during the call (its
+ *   own word, about this call), else `declared_readonly` when it is registered with `readOnlyHint: true` (a hint,
+ *   given at registration). This implementation has no independent effect ledger, so it never says `ledger_observed`.
  * - Anything else (an error result, or a normal result with no such knowledge): unknown.
  */
 export function dispositionOf(call, result) {
@@ -122,7 +173,8 @@ export function dispositionOf(call, result) {
   const failed = result?.isError === true;
   if (count > 0) return { disposition: failed ? "failed_after_effects" : "completed", effectCount: count };
   if (call.refused) return { disposition: "not_executed", effectCount: 0 };
-  if (!failed && (call.readOnly || call.noEffect)) return { disposition: "completed", effectCount: 0 };
+  if (!failed && call.noEffect) return { disposition: "completed", effectCount: 0, effectsBasis: "tool_affirmed" };
+  if (!failed && call.readOnly) return { disposition: "completed", effectCount: 0, effectsBasis: "declared_readonly" };
   return undefined;
 }
 
@@ -229,7 +281,11 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
     if (!outcome) return undefined;   // unknown outcome: no statement signed, none stored (proposal, requirement 2)
     const body = sdk.callStatement(`${observedBy}:c-${++counter}`, invocationId, observedBy,
       outcome.disposition, outcome.effectCount, Math.floor(Date.now() / 1000), { argsDigest: binding.argsDigest });
-    if (binding.argsUnbound !== undefined) body.args_unbound = binding.argsUnbound;
+    if (binding.argsUnbound !== undefined) {
+      body.args_unbound = binding.argsUnbound;
+      body.args_unbound_paths = [...binding.argsUnboundPaths];
+    }
+    if (outcome.effectsBasis !== undefined) body.effects_basis = outcome.effectsBasis;   // inside the signature
     if (taskId !== undefined) body.task = taskId;   // inside the signature: a statement for one task can't serve another
     const statement = observerKey.sign(body, { v: 2 });
     if (persist) await store.put(invocationId, statement);   // persisted before the result leaves the server
