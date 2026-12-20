@@ -17,12 +17,14 @@
 // It does so only when the client advertised revision 0.5 with `wantsReceipts: true`, and the request carries an
 // invocation id under `io.modelcontextprotocol/invocation-id`.
 //
-// Calls run as tasks (proposal, "Composition with Tasks"). A task-augmented `tools/call` (params.task) gets no statement
-// in the response that creates the task. The invocation id is the idempotency key for task creation: a repeat of an
-// accepted invocation id returns the existing task and never creates a second one, and a repeat whose arguments differ
-// is rejected. The server's task runner executes the work through `extension.runTask(taskId, work)`, which signs the
-// statement at the terminal status, naming the task in `task`, stores it under the invocation id (so it outlives the
-// task and stays recoverable), and returns the final result with the statement in its `_meta`.
+// Calls run as tasks (proposal, "Composition with Tasks"). A response that hands back a task (SDK 2.6's flat
+// `resultType: "task"` handle, or an earlier draft's nested `task.taskId`) is never signed: the call hasn't finished.
+// When the server may answer with a task (the request declares the Tasks extension, or carries `params.task`), the
+// invocation id is the idempotency key for task creation: a repeat of an accepted id returns the existing task and
+// never creates a second one, and a repeat whose arguments differ is rejected. The work runs through
+// `extension.runTask(taskId, work)`, which signs the statement at the terminal status, naming the task in `task`,
+// stores it under the invocation id (so it outlives the task and stays recoverable), and returns the final result
+// with the statement in its `_meta`.
 //
 // Client side: `amepEvidenceClient()` is a client extension that advertises `wantsReceipts`; `statementSettings()`
 // and `supportsStatements()` let a client discover, before calling any tool, whether a server signs call statements.
@@ -110,6 +112,31 @@ function clientSettings(request, ctx, server) {
   return server.getClientCapabilities()?.extensions?.[EXTENSION_ID];
 }
 
+export const TASKS_EXTENSION_ID = "io.modelcontextprotocol/tasks";
+
+/**
+ * The task id of a response that hands back a task, or undefined. SDK 2.6 and the Tasks extension (SEP-2663) answer
+ * with a flat handle: `resultType: "task"` and a top-level `taskId`. Earlier drafts nested it under `task.taskId`.
+ */
+export function taskIdOf(result) {
+  if (result?.resultType === "task" && typeof result.taskId === "string") return result.taskId;
+  if (typeof result?.task?.taskId === "string") return result.task.taskId;
+  return undefined;
+}
+
+/**
+ * True when the server may answer this call with a task: the request declared the Tasks extension in its per-request
+ * capabilities (protocol 2026-07-28, SDK 2.6), or carried an earlier draft's `params.task`. The server decides whether
+ * a task is created, so this only says the invocation id must work as the idempotency key for task creation.
+ */
+function mayCreateTask(request, ctx) {
+  const params = request?.params ?? {};
+  if (params.task && typeof params.task === "object") return true;
+  const envelope = ctx?.mcpReq?.envelope ?? params._meta;
+  const extensions = envelope?.[CLIENT_CAPABILITIES_KEY]?.extensions;
+  return !!(extensions && typeof extensions === "object" && Object.hasOwn(extensions, TASKS_EXTENSION_ID));
+}
+
 /** True when a client's settings ask for statements under a revision this implementation knows. */
 const wantsStatements = s => !!(s && typeof s === "object" && s.revision === REVISION && s.wantsReceipts === true);
 
@@ -166,13 +193,22 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
      * CallToolResult, with the statement in its `_meta` when one was signed: the result `tasks/result` returns.
      */
     async runTask(taskId, work) {
-      const created = pending.get(taskId);
+      // The call that created the task. A tool handler that starts the work itself, before it returns the task
+      // handle (the SDK 2.6 pattern), runs inside that call, so it is the call in progress; a runner that starts the
+      // work later finds it in `pending`, where the middleware put it when the handle came back.
+      const current = recording.getStore();
+      const created = typeof current?.invocationId === "string"
+        ? { invocationId: current.invocationId, argsDigest: current.argsDigest, creator: current }
+        : pending.get(taskId);
       if (!created) return work();
+      created.creator.ranTask = taskId;   // the middleware then doesn't park the task in `pending`
       const call = { effects: [], refused: false };
       let result;
       try { result = await recording.run(call, work); }
       catch (e) { result = { isError: true, content: [{ type: "text", text: String(e?.message ?? e) }] }; }
       pending.delete(taskId);
+      // Effects the handler recorded before it handed back the task belong to this call too.
+      call.effects = [...created.creator.effects, ...call.effects];
       return withStatement(result, await mint(created.invocationId, created.argsDigest, call, result, taskId));
     },
     setup(ctx) {
@@ -198,30 +234,41 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
         // The raw arguments, as the client sent them, before any defaults are applied.
         const argsDigest = sdk.argsDigest(params.arguments ?? {});
 
-        if (params.task && typeof params.task === "object") {
+        // A response that hands back a task is never signed: the call hasn't finished, so "no effect recorded" says
+        // nothing yet (proposal, Composition with Tasks, item 2). The task's statement is signed at its terminal
+        // status by runTask. Returns the result unchanged.
+        const createdTask = (result, call, taskId) => {
+          if (call.ranTask !== taskId) pending.set(taskId, { invocationId, argsDigest, creator: call });
+          return result;
+        };
+
+        if (mayCreateTask(request, requestCtx)) {
           // One task per invocation (proposal, Composition with Tasks, item 5).
           const prior = accepted.get(invocationId);
           if (prior) {
             if (prior.argsDigest !== argsDigest)
               throw new ProtocolError(ProtocolErrorCode.InvalidParams, "this invocation id was already accepted with different arguments");
-            return prior.response;   // the existing task, never a second one
+            const earlier = await prior.response.catch(() => undefined);
+            if (taskIdOf(earlier) !== undefined) return earlier;   // the existing task, never a second one
+            // The earlier call ran directly, so no task exists: run this one as a direct call, below.
+          } else {
+            const call = { effects: [], refused: false, invocationId, argsDigest };
+            const response = Promise.resolve(recording.run(call, () => next(request, requestCtx)));
+            accepted.set(invocationId, { argsDigest, response });   // set before awaiting, so concurrent repeats wait for it
+            let result;
+            try { result = await response; } catch (e) { accepted.delete(invocationId); throw e; }
+            const taskId = taskIdOf(result);
+            if (taskId !== undefined) return createdTask(result, call, taskId);
+            accepted.delete(invocationId);   // the server ran it directly: no task was created, so sign as for any call
+            return withStatement(result, await mint(invocationId, argsDigest, call, result));
           }
-          const direct = { effects: [], refused: false };
-          const response = Promise.resolve(recording.run(direct, () => next(request, requestCtx)));
-          accepted.set(invocationId, { argsDigest, response });   // set before awaiting, so concurrent repeats wait for it
-          let result;
-          try { result = await response; } catch (e) { accepted.delete(invocationId); throw e; }
-          const taskId = result?.task?.taskId;
-          if (typeof taskId === "string") {
-            pending.set(taskId, { invocationId, argsDigest });
-            return result;   // the response that creates a task carries no statement
-          }
-          accepted.delete(invocationId);   // the server ran it directly: no task was created, so sign as for any call
-          return withStatement(result, await mint(invocationId, argsDigest, direct, result));
         }
 
-        const call = { effects: [], refused: false };
+        const call = { effects: [], refused: false, invocationId, argsDigest };
         const result = await recording.run(call, () => next(request, requestCtx));
+        // A task handle is never signed, whatever told the server to create it.
+        const taskId = taskIdOf(result);
+        if (taskId !== undefined) return createdTask(result, call, taskId);
         return withStatement(result, await mint(invocationId, argsDigest, call, result));
       });
     },

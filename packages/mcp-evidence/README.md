@@ -123,20 +123,32 @@ The SDK turns a thrown tool error into an error result before middleware sees it
 
 ## Calls run as tasks
 
-The proposal's "Composition with Tasks" (agents-ig#31, clarification 3). The SDK carries the Tasks wire types but leaves running tasks to the server, so the extension provides two pieces and the server's task runner supplies the rest:
-- **One task per invocation.** For a task-augmented `tools/call` (`params.task`), the invocation id is the idempotency key for task creation. A repeat of an accepted id returns the existing task, even when the repeats arrive together, and never creates a second one. A repeat whose arguments differ is rejected with `InvalidParams`. Direct calls are not deduplicated: a lost direct response is recovered with `resources/read`.
-- **The statement at the terminal status.** The response that creates the task carries no statement. The task runner executes the work through `extension.runTask(taskId, work)`, where tools report effects with `recordEffect` as usual. At the end it signs the statement with `task` set to the task id, inside the signature, so a statement for one task can't be presented for another. It stores the statement under the invocation id, so the statement outlives the task, and returns the final result with the statement in `_meta`: the result `tasks/result` returns.
+The proposal's "Composition with Tasks" (agents-ig#31, clarification 3). The SDK owns the Tasks wire (from 2.6.0, `TasksExtension` and a `TaskStore`) and leaves running the work to the server, so the extension provides two pieces and the server's task runner supplies the rest:
+- **One task per invocation.** When the server may answer with a task, the invocation id is the idempotency key for task creation. That's when the request declares `io.modelcontextprotocol/tasks` in its capabilities (protocol 2026-07-28, SDK 2.6.0) or carries an earlier draft's `params.task`. A repeat of an accepted id returns the existing task, even when the repeats arrive together, and never creates a second one. A repeat whose arguments differ is rejected with `InvalidParams`. Direct calls are not deduplicated: a lost direct response is recovered with `resources/read`.
+- **The statement at the terminal status.** A response that hands back a task is never signed, whatever told the server to create it. That covers SDK 2.6.0's flat handle (`resultType: "task"`, top-level `taskId`) and the earlier nested `task.taskId`. The call hasn't finished, so "no effect recorded" says nothing yet. The work runs through `extension.runTask(taskId, work)`, where tools report effects with `recordEffect` as usual. At the end it signs the statement with `task` set to the task id, inside the signature, so a statement for one task can't be presented for another. It stores the statement under the invocation id, so the statement outlives the task, and returns the final result with the statement in `_meta`.
+
+With SDK 2.6.0, start the work inside the tool handler, as the SDK's Tasks example does, and complete the task with what `runTask` returns:
 
 ```js
 const evidence = amepEvidence({ observerKey, observedBy, keysUrl });
-// in the server's task runner, once the task is created:
-const final = await evidence.runTask(taskId, async () => {
-  recordEffect("saas.update", "tickets:issue/4821", "write_shared");
-  return { content: [{ type: "text", text: "closed" }] };
+const store = new InMemoryTaskStore();
+const tasks = new TasksExtension(store);
+const mcp = new McpServer(info, { extensions: [tasks, evidence] });
+
+mcp.registerTool("update_ticket", { inputSchema }, async (input, ctx) => {
+  const task = await tasks.create(ctx, { ttlMs: 60_000 });
+  const handle = store.handle(task.taskId);
+  void evidence.runTask(task.taskId, async () => {
+    recordEffect("saas.update", "tickets:issue/4821", "write_shared");
+    return { content: [{ type: "text", text: "closed" }] };
+  }).then(final => handle.complete(final));
+  return task;
 });
 ```
 
-A thrown `NotExecuted` ends the task as `not_executed`. Any other throw, such as a failure or a cancellation whose effects aren't known, ends it with no statement, as for direct calls. If the server answers a task-augmented call directly instead of creating a task, the call is signed like any direct call, without `task`.
+A runner that starts the work later, after the handle came back, calls `runTask` the same way. Effects the handler recorded before handing back the task count in the task's statement. A thrown `NotExecuted` ends the task as `not_executed`. Any other throw, such as a failure or a cancellation whose effects aren't known, ends it with no statement, as for direct calls. If the server answers directly instead of creating a task, the call is signed like any direct call, without `task`.
+
+Found by Maxim Frolov running this extension on SDK 2.6.0 (agents-ig#31). The middleware didn't recognise the flat handle, so it signed `not_executed` on each creation response while the task was still working, and didn't deduplicate a repeated invocation id. `test/tasks-sdk26.test.mjs` reproduces that run.
 
 ## Changes from revision 0.3 (package 0.1.0-alpha.1)
 
