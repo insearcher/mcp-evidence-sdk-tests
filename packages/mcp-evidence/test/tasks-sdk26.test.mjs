@@ -11,11 +11,24 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Key, keyset, sigOk } from "@stafordtituss/amep";
 import { amepEvidence, recordEffect, EXTENSION_ID, INVOCATION_ID_KEY, CALL_STATEMENT_KEY, CLIENT_CAPABILITIES_KEY, REVISION,
-  TASKS_EXTENSION_ID, taskIdOf, newInvocationId } from "../src/extension.mjs";
+  TASKS_EXTENSION_ID, taskIdOf, currentTaskHandle, defaultTaskPrincipal, SNAPSHOT_KEY, newInvocationId } from "../src/extension.mjs";
 
-function harness({ declareTasks = true } = {}) {
+function harness({ declareTasks = true, withTaskStore = false } = {}) {
   const observerKey = Key.generate("tasks26-observer-1", ["observer"]);
-  const ext = amepEvidence({ observerKey, observedBy: "server:tasks.example", keysUrl: "https://tasks.example/keys" });
+  // A stand-in for the SDK 2.6.0 TaskStore's `get`: the task's current record, from the runner's own state.
+  const lookups = [];
+  const taskStore = {
+    async get(taskId, access) {
+      lookups.push({ taskId, access });
+      if (!handles.has(taskId)) return undefined;
+      const h = handles.get(taskId);
+      return finals.has(taskId)
+        ? { ...h, status: "completed", lastUpdatedAt: "2026-12-20T00:00:05Z", result: finals.get(taskId) }
+        : h;
+    },
+  };
+  const ext = amepEvidence({ observerKey, observedBy: "server:tasks.example", keysUrl: "https://tasks.example/keys",
+    ...(withTaskStore ? { taskStore } : {}) });
   let middleware;
   ext.setup({
     capability() {},
@@ -30,10 +43,12 @@ function harness({ declareTasks = true } = {}) {
   let created = 0, counter = 0, release;
   const gate = new Promise(r => { release = r; });
   const finals = new Map();   // task id -> the result the task completed with (what tasks/get returns)
+  const handles = new Map();  // task id -> the handle the task was created with
   const done = [];
   const handler = async () => {
     const taskId = `task-${++created}`;
     const handle = { resultType: "task", taskId, status: "working", createdAt: "2026-12-20T00:00:00Z", lastUpdatedAt: "2026-12-20T00:00:00Z", ttlMs: 60000 };
+    handles.set(taskId, handle);
     done.push(ext.runTask(taskId, async () => {
       await gate;   // held open until the test releases it
       counter++;
@@ -46,7 +61,7 @@ function harness({ declareTasks = true } = {}) {
     arguments: args, _meta: { [INVOCATION_ID_KEY]: invocationId } } }, requestCtx, next);
   const finish = async () => { release(); await Promise.all(done); };
   const verifies = s => sigOk(s, keyset(observerKey)[observerKey.kid]);
-  return { ext, call, finish, finals, verifies, created: () => created, counter: () => counter };
+  return { ext, call, finish, finals, verifies, lookups, created: () => created, counter: () => counter };
 }
 
 test("taskIdOf reads the SDK 2.6 flat handle and the earlier nested one", () => {
@@ -175,4 +190,63 @@ test("if recording completion fails, the statement is not stored", async () => {
   });
   await assert.rejects(run, /store down/);
   assert.equal(await h.ext.store.get(id), undefined);
+});
+
+// From a later run by Maxim Frolov (agents-ig#31): a repeat after the task completed returned the task's creation-time
+// status, `working`, and only the next tasks/get showed `completed`. One task per invocation still held.
+test("a repeat after completion returns the creation-time handle, and names it, when no task store is given", async () => {
+  const h = harness();
+  const id = newInvocationId();
+  const first = await h.call(id, { by: 1 });
+  assert.equal(first._meta?.[SNAPSHOT_KEY], undefined, "the response that creates the task is current: nothing to name");
+  await h.finish();
+  const again = await h.call(id, { by: 1 });
+  assert.equal(again.taskId, first.taskId);
+  assert.equal(again.status, "working", "the snapshot from creation: the client learns the current status with tasks/get");
+  const named = again._meta[SNAPSHOT_KEY];
+  assert.equal(named.status, "working");
+  assert.ok(Date.parse(named.as_of) <= Date.now(), "as_of: when the server recorded the creation-time handle");
+  assert.equal(again._meta[SNAPSHOT_KEY].as_of, (await h.call(id, { by: 1 }))._meta[SNAPSHOT_KEY].as_of,
+    "every repeat names the same recorded state, not the time of the repeat");
+  assert.equal(again._meta?.[CALL_STATEMENT_KEY], undefined, "a task handle is never signed");
+  assert.equal(h.created(), 1);
+  assert.equal(h.counter(), 1, "the work ran once");
+});
+
+test("a repeat after completion returns status completed when the task store is given", async () => {
+  const h = harness({ withTaskStore: true });
+  const id = newInvocationId();
+  const first = await h.call(id, { by: 1 });
+  const whileWorking = await h.call(id, { by: 1 });
+  assert.equal(whileWorking.status, "working");
+  await h.finish();
+  const again = await h.call(id, { by: 1 });
+  assert.equal(again.resultType, "task", "still the task handle: the result and its statement come from tasks/get");
+  assert.equal(again.taskId, first.taskId);
+  assert.equal(again.status, "completed");
+  assert.equal(again.lastUpdatedAt, "2026-12-20T00:00:05Z");
+  assert.equal(again.createdAt, first.createdAt);
+  assert.equal(again.result, undefined);
+  assert.equal(again._meta?.[CALL_STATEMENT_KEY], undefined);
+  assert.equal(again._meta[SNAPSHOT_KEY].status, "completed", "the answer names the state it reports");
+  assert.ok(Date.parse(again._meta[SNAPSHOT_KEY].as_of) >= Date.parse(whileWorking._meta[SNAPSHOT_KEY].as_of),
+    "as_of: when the store was read for this answer");
+  assert.deepEqual(h.lookups.at(-1), { taskId: first.taskId, access: { principal: undefined } });
+  assert.equal(h.created(), 1);
+  assert.equal(h.counter(), 1);
+  await assert.rejects(h.call(id, { by: 2 }), /different arguments/, "a repeat with other arguments is still rejected");
+});
+
+test("currentTaskHandle keeps the creation-time handle, named, when the store doesn't return the task", async () => {
+  const handle = { resultType: "task", taskId: "t-1", status: "working", statusMessage: "starting", createdAt: "x", lastUpdatedAt: "x", ttlMs: null };
+  const snapshot = { ...handle, _meta: { [SNAPSHOT_KEY]: { status: "working", as_of: "r" } } };
+  assert.deepEqual(await currentTaskHandle(handle, { recordedAt: "r" }), snapshot);
+  assert.deepEqual((await currentTaskHandle(handle))._meta[SNAPSHOT_KEY], { status: "working", as_of: "x" }, "else the handle's lastUpdatedAt");
+  for (const get of [async () => undefined, async () => { throw new Error("down"); }, async () => ({ taskId: "t-2", status: "completed" })])
+    assert.deepEqual(await currentTaskHandle(handle, { taskStore: { get }, recordedAt: "r" }), snapshot, "unknown, expired, another principal, or down");
+  const failed = await currentTaskHandle(handle, { taskStore: { get: async () => ({ taskId: "t-1", status: "failed", lastUpdatedAt: "y" }) }, now: () => "n" });
+  assert.deepEqual(failed, { resultType: "task", taskId: "t-1", status: "failed", createdAt: "x", lastUpdatedAt: "y", ttlMs: null,
+    _meta: { [SNAPSHOT_KEY]: { status: "failed", as_of: "n" } } }, "a stale statusMessage is dropped with the stale status");
+  assert.equal(defaultTaskPrincipal({ http: { authInfo: { clientId: "c", extra: { sub: "u" } } } }), JSON.stringify(["c", "u"]));
+  assert.equal(defaultTaskPrincipal({}), undefined);
 });

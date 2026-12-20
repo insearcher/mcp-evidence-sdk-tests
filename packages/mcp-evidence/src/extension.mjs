@@ -232,6 +232,49 @@ export function taskIdOf(result) {
   return undefined;
 }
 
+/** The default task principal, as the SDK's `TasksExtension` reads it: the OAuth client id, with the token subject. */
+export function defaultTaskPrincipal(requestCtx) {
+  const authInfo = requestCtx?.http?.authInfo;
+  if (authInfo === undefined) return undefined;
+  const subject = authInfo.extra?.sub;
+  return typeof subject === "string" || typeof subject === "number" ? JSON.stringify([authInfo.clientId, subject]) : authInfo.clientId;
+}
+
+/** The `_meta` member that names the state a repeat's answer reports: `{ status, as_of }`. */
+export const SNAPSHOT_KEY = "io.modelcontextprotocol/snapshot";
+
+/**
+ * The task handle a repeat of an accepted invocation id returns (proposal, Composition with Tasks, item 5), naming the
+ * state it reports in `_meta[SNAPSHOT_KEY]`: `{ status, as_of }`, where `as_of` is when that status was read, so
+ * "working when the task was created" is never read as "working now". Without a task store this is the handle from
+ * creation time, and `as_of` is `recordedAt`, when the server recorded it; the client learns the current status with
+ * `tasks/get`. With one, the handle takes the task's current `status`, `statusMessage` and `lastUpdatedAt` from
+ * `taskStore.get(taskId, access)`, and `as_of` is the time of that read. A task the store doesn't return (unknown,
+ * expired, another principal), or a store that throws, leaves the creation-time handle. Only the status is refreshed:
+ * a completed task's result, and its statement, still come from `tasks/get`.
+ */
+export async function currentTaskHandle(handle, { taskStore, access, recordedAt, now = () => new Date().toISOString() } = {}) {
+  const taskId = taskIdOf(handle);
+  if (taskId === undefined) return handle;
+  const nested = handle.resultType !== "task";
+  const named = (h, status, asOf) => ({ ...h, _meta: { ...(h._meta ?? {}), [SNAPSHOT_KEY]: { status, as_of: asOf } } });
+  const snapshot = () => {
+    const t = nested ? handle.task : handle;
+    return named(handle, t.status, recordedAt ?? t.lastUpdatedAt ?? t.createdAt);
+  };
+  if (!taskStore) return snapshot();
+  let task;
+  try { task = await taskStore.get(taskId, access); } catch { return snapshot(); }
+  if (!task || typeof task.status !== "string" || (task.taskId !== undefined && task.taskId !== taskId)) return snapshot();
+  const asOf = now();
+  const refresh = old => {
+    const { statusMessage: _, ...rest } = old;
+    return { ...rest, status: task.status, ...(typeof task.statusMessage === "string" ? { statusMessage: task.statusMessage } : {}),
+      ...(typeof task.lastUpdatedAt === "string" ? { lastUpdatedAt: task.lastUpdatedAt } : {}) };
+  };
+  return named(nested ? { ...handle, task: refresh(handle.task) } : refresh(handle), task.status, asOf);
+}
+
 /**
  * True when the server may answer this call with a task: the request declared the Tasks extension in its per-request
  * capabilities (protocol 2026-07-28, SDK 2.6), or carried an earlier draft's `params.task`. The server decides whether
@@ -261,9 +304,15 @@ const wantsStatements = s => !!(s && typeof s === "object" && s.revision === REV
  * @param {object} [o.store]     statement store with async put(id, statement) / get(id); in memory by default
  * @param {(message: string, detail: object) => void} [o.report] told about tool bugs, such as effects recorded in a
  *   call that also affirmed it had none (default: console.warn)
+ * @param {{ get(taskId: string, access?: { principal?: string }): Promise<object | undefined> }} [o.taskStore] the
+ *   Tasks extension's store (SDK 2.6: `TaskStore`, or `tasks.store`). When given, a repeat of an accepted invocation
+ *   id returns the task's current status instead of the one it had at creation, and names it (see `currentTaskHandle`).
+ * @param {(requestCtx: object) => string | undefined} [o.taskPrincipal] the principal for `taskStore.get`; pass the
+ *   same function as the Tasks extension's `principal` option (default: the SDK's default, `defaultTaskPrincipal`)
  */
 export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery = true, store = new MemoryStatementStore(),
-  report = (message, detail) => console.warn(`call-statements: ${message}`, detail) }) {
+  report = (message, detail) => console.warn(`call-statements: ${message}`, detail), taskStore,
+  taskPrincipal = defaultTaskPrincipal }) {
   if (!observerKey?.roles?.includes("observer")) throw new Error("observerKey must hold the observer role");
   if (typeof observerKey.publicEntry !== "function" || observerKey.publicEntry().alg !== "Ed25519")
     throw new Error("observerKey must be an Ed25519 key: this implementation signs with Ed25519 only");
@@ -395,12 +444,18 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
             if (prior.sameArgs !== sameArgs)
               throw new ProtocolError(ProtocolErrorCode.InvalidParams, "this invocation id was already accepted with different arguments");
             const earlier = await prior.response.catch(() => undefined);
-            if (taskIdOf(earlier) !== undefined) return earlier;   // the existing task, never a second one
+            // The existing task, never a second one, naming the state it reports: its current status when the task
+            // store is at hand, otherwise the one it had when it was created.
+            if (taskIdOf(earlier) !== undefined)
+              return currentTaskHandle(earlier, { taskStore, access: { principal: taskPrincipal(requestCtx) }, recordedAt: prior.recordedAt });
             // The earlier call ran directly, so no task exists: run this one as a direct call, below.
           } else {
             const call = newCall(tool, readOnly(tool), { invocationId, binding });
-            const response = Promise.resolve(recording.run(call, () => next(request, requestCtx)));
-            accepted.set(invocationId, { sameArgs, response });   // set before awaiting, so concurrent repeats wait for it
+            const entry = { sameArgs };
+            // `recordedAt`: when the task's handle came back, the time a repeat's creation-time snapshot reports.
+            const response = entry.response = Promise.resolve(recording.run(call, () => next(request, requestCtx)))
+              .then(r => { entry.recordedAt = new Date().toISOString(); return r; });
+            accepted.set(invocationId, entry);   // set before awaiting, so concurrent repeats wait for it
             let result;
             try { result = await response; } catch (e) { accepted.delete(invocationId); throw e; }
             const taskId = taskIdOf(result);

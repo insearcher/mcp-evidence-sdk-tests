@@ -138,8 +138,8 @@ The proposal's "Composition with Tasks" (agents-ig#31, clarification 3). The SDK
 With SDK 2.6.0, start the work inside the tool handler, as the SDK's Tasks example does, and complete the task with what `runTask` returns:
 
 ```js
-const evidence = amepEvidence({ observerKey, observedBy, keysUrl });
 const store = new InMemoryTaskStore();
+const evidence = amepEvidence({ observerKey, observedBy, keysUrl, taskStore: store });
 const tasks = new TasksExtension(store);
 const mcp = new McpServer(info, { extensions: [tasks, evidence] });
 
@@ -155,6 +155,8 @@ mcp.registerTool("update_ticket", { inputSchema }, async (input, ctx) => {
 ```
 
 Pass `complete` so the task store records the terminal status before the statement becomes recoverable: otherwise `resources/read` could return a completed statement while `tasks/get` still says working (found by Maxim Frolov's second run). A runner that starts the work later, after the handle came back, calls `runTask` the same way. Effects the handler recorded before handing back the task count in the task's statement. A thrown `NotExecuted` ends the task as `not_executed`. Any other throw, such as a failure or a cancellation whose effects aren't known, ends it with no statement, as for direct calls. If the server answers directly instead of creating a task, the call is signed like any direct call, without `task`.
+
+A repeat of an accepted invocation id returns the task handle, never the result. Without `taskStore`, that's the handle from creation time, so its `status` can be stale: a repeat after the task completed still says `working`, and the client learns the current status with `tasks/get`. Pass the Tasks extension's store as `taskStore` and the repeat carries the task's current `status`, `statusMessage` and `lastUpdatedAt`, read with `taskStore.get(taskId, { principal })`. If you set the Tasks extension's `principal` option, pass the same function as `taskPrincipal`. A task the store doesn't return, or a store that throws, leaves the creation-time handle. Either way the answer names the state it reports, in `_meta["io.modelcontextprotocol/snapshot"]` as `{ status, as_of }`: `as_of` is when the server recorded the creation-time handle, or when it read the store for this answer, so "working when created" is never read as "working now". Found in a later run by Maxim Frolov (agents-ig#31), where the repeat returned `working` and the next `tasks/get` showed `completed`; the handler still ran once (`test/tasks-sdk26.test.mjs`). Naming the state was Brandon's (Voicescape) pin.
 
 Found by Maxim Frolov running this extension on SDK 2.6.0 (agents-ig#31). The middleware didn't recognise the flat handle, so it signed `not_executed` on each creation response while the task was still working, and didn't deduplicate a repeated invocation id. `test/tasks-sdk26.test.mjs` reproduces that run.
 
@@ -180,11 +182,11 @@ The prototype (`prototypes/mcp-amep-evidence-ts`) wrapped each tool handler, so 
 npm test
 ```
 
-There are 101 tests. They run real MCP sessions on both protocol eras (`initialize`, and `2026-07-28` with `server/discover`), over in-memory, HTTP and stdio transports. They cover:
+There are 104 tests. They run real MCP sessions on both protocol eras (`initialize`, and `2026-07-28` with `server/discover`), over in-memory, HTTP and stdio transports. They cover:
 - the key set and each step of checking a statement, including an ML-DSA-65 statement, which is not evidence;
 - recovery and the cases where it fails;
 - when a call with no effect recorded is signed (`readOnlyHint`, `recordNoEffect()`, a refusal, or nothing) and its `effects_basis`, and arguments holding a number outside I-JSON (`args_unbound`, `args_unbound_paths`, and a rewrite that moves a big number);
-- calls run as tasks: the statement at the terminal status, `task` inside the signature, recovery after the task, one task per invocation (including concurrent repeats), and a repeat with other arguments rejected (`test/tasks.test.mjs`, which drives the middleware directly, since the SDK runs no tasks itself);
+- calls run as tasks: the statement at the terminal status, `task` inside the signature, recovery after the task, one task per invocation (including concurrent repeats), a repeat after completion with and without `taskStore`, and a repeat with other arguments rejected (`test/tasks.test.mjs` and `test/tasks-sdk26.test.mjs`, which drive the middleware directly, since the SDK runs no tasks itself);
 - a cross-check of the verdicts against AMEP's Python verifier.
 
 Install `@modelcontextprotocol/server` and `@modelcontextprotocol/client` 2.5.0 or later first (peer dependencies).
