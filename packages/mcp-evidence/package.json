@@ -1,7 +1,7 @@
 {
   "name": "@stafordtituss/amep-mcp-evidence",
   "version": "0.2.0-alpha.1",
-  "description": "The io.modelcontextprotocol/call-statements MCP extension (revision 0.5: signed call statements, Ed25519) on the MCP TypeScript SDK's extension API",
+  "description": "The io.modelcontextprotocol/call-statements MCP extension (revision 0.6: signed call statements, Ed25519) on the MCP TypeScript SDK's extension API",
   "type": "module",
   "exports": {
     ".": "./src/extension.mjs",

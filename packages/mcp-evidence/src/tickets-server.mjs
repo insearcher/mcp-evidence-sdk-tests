@@ -14,7 +14,7 @@ export const KEYS_URL = "https://tickets.example/.well-known/call-statement-keys
 /**
  * A server factory for createMcpHandler / serveStdio, plus the observer key it signs with and the JWK Set it
  * publishes. State and key are shared by every instance the factory makes. `buggy` makes update_ticket write to the
- * wrong ticket: the call statement still says one effect was completed, because revision 0.5 carries no receipt of
+ * wrong ticket: the call statement still says one effect was completed, because revision 0.6 carries no receipt of
  * what was done.
  */
 export function ticketServer({ observerKey = Key.generate("tickets-observer-1", ["observer"]), buggy = false,

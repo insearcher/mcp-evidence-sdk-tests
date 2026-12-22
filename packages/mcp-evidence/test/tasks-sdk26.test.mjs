@@ -11,7 +11,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Key, keyset, sigOk } from "@stafordtituss/amep";
 import { amepEvidence, recordEffect, EXTENSION_ID, INVOCATION_ID_KEY, CALL_STATEMENT_KEY, CLIENT_CAPABILITIES_KEY, REVISION,
-  TASKS_EXTENSION_ID, taskIdOf, currentTaskHandle, defaultTaskPrincipal, SNAPSHOT_KEY, newInvocationId } from "../src/extension.mjs";
+  TASKS_EXTENSION_ID, taskIdOf, currentTaskHandle, defaultTaskPrincipal, REPLAY_KEY, newInvocationId } from "../src/extension.mjs";
 
 function harness({ declareTasks = true, withTaskStore = false } = {}) {
   const observerKey = Key.generate("tasks26-observer-1", ["observer"]);
@@ -198,15 +198,15 @@ test("a repeat after completion returns the creation-time handle, and names it, 
   const h = harness();
   const id = newInvocationId();
   const first = await h.call(id, { by: 1 });
-  assert.equal(first._meta?.[SNAPSHOT_KEY], undefined, "the response that creates the task is current: nothing to name");
+  assert.equal(first._meta?.[REPLAY_KEY], undefined, "the response that creates the task is not a replay");
   await h.finish();
   const again = await h.call(id, { by: 1 });
   assert.equal(again.taskId, first.taskId);
-  assert.equal(again.status, "working", "the snapshot from creation: the client learns the current status with tasks/get");
-  const named = again._meta[SNAPSHOT_KEY];
-  assert.equal(named.status, "working");
+  assert.equal(again.status, "working", "the handle from creation: the client learns the current status with tasks/get");
+  const named = again._meta[REPLAY_KEY];
+  assert.deepEqual([named.replayed, named.status], [true, "working"], "marked as a replay, with the state it reports");
   assert.ok(Date.parse(named.as_of) <= Date.now(), "as_of: when the server recorded the creation-time handle");
-  assert.equal(again._meta[SNAPSHOT_KEY].as_of, (await h.call(id, { by: 1 }))._meta[SNAPSHOT_KEY].as_of,
+  assert.equal(again._meta[REPLAY_KEY].as_of, (await h.call(id, { by: 1 }))._meta[REPLAY_KEY].as_of,
     "every repeat names the same recorded state, not the time of the repeat");
   assert.equal(again._meta?.[CALL_STATEMENT_KEY], undefined, "a task handle is never signed");
   assert.equal(h.created(), 1);
@@ -228,8 +228,10 @@ test("a repeat after completion returns status completed when the task store is 
   assert.equal(again.createdAt, first.createdAt);
   assert.equal(again.result, undefined);
   assert.equal(again._meta?.[CALL_STATEMENT_KEY], undefined);
-  assert.equal(again._meta[SNAPSHOT_KEY].status, "completed", "the answer names the state it reports");
-  assert.ok(Date.parse(again._meta[SNAPSHOT_KEY].as_of) >= Date.parse(whileWorking._meta[SNAPSHOT_KEY].as_of),
+  assert.deepEqual(again._meta[REPLAY_KEY].replayed, true);
+  assert.equal(again._meta[REPLAY_KEY].status, "completed", "the answer names the state it reports");
+  assert.equal(again._meta[REPLAY_KEY].status, again.status, "and the handle's own status says the same");
+  assert.ok(Date.parse(again._meta[REPLAY_KEY].as_of) >= Date.parse(whileWorking._meta[REPLAY_KEY].as_of),
     "as_of: when the store was read for this answer");
   assert.deepEqual(h.lookups.at(-1), { taskId: first.taskId, access: { principal: undefined } });
   assert.equal(h.created(), 1);
@@ -239,14 +241,14 @@ test("a repeat after completion returns status completed when the task store is 
 
 test("currentTaskHandle keeps the creation-time handle, named, when the store doesn't return the task", async () => {
   const handle = { resultType: "task", taskId: "t-1", status: "working", statusMessage: "starting", createdAt: "x", lastUpdatedAt: "x", ttlMs: null };
-  const snapshot = { ...handle, _meta: { [SNAPSHOT_KEY]: { status: "working", as_of: "r" } } };
-  assert.deepEqual(await currentTaskHandle(handle, { recordedAt: "r" }), snapshot);
-  assert.deepEqual((await currentTaskHandle(handle))._meta[SNAPSHOT_KEY], { status: "working", as_of: "x" }, "else the handle's lastUpdatedAt");
+  const recorded = { ...handle, _meta: { [REPLAY_KEY]: { replayed: true, status: "working", as_of: "r" } } };
+  assert.deepEqual(await currentTaskHandle(handle, { recordedAt: "r" }), recorded);
+  assert.deepEqual((await currentTaskHandle(handle))._meta[REPLAY_KEY], { replayed: true, status: "working", as_of: "x" }, "else the handle's lastUpdatedAt");
   for (const get of [async () => undefined, async () => { throw new Error("down"); }, async () => ({ taskId: "t-2", status: "completed" })])
-    assert.deepEqual(await currentTaskHandle(handle, { taskStore: { get }, recordedAt: "r" }), snapshot, "unknown, expired, another principal, or down");
+    assert.deepEqual(await currentTaskHandle(handle, { taskStore: { get }, recordedAt: "r" }), recorded, "unknown, expired, another principal, or down");
   const failed = await currentTaskHandle(handle, { taskStore: { get: async () => ({ taskId: "t-1", status: "failed", lastUpdatedAt: "y" }) }, now: () => "n" });
   assert.deepEqual(failed, { resultType: "task", taskId: "t-1", status: "failed", createdAt: "x", lastUpdatedAt: "y", ttlMs: null,
-    _meta: { [SNAPSHOT_KEY]: { status: "failed", as_of: "n" } } }, "a stale statusMessage is dropped with the stale status");
+    _meta: { [REPLAY_KEY]: { replayed: true, status: "failed", as_of: "n" } } }, "a stale statusMessage is dropped with the stale status");
   assert.equal(defaultTaskPrincipal({ http: { authInfo: { clientId: "c", extra: { sub: "u" } } } }), JSON.stringify(["c", "u"]));
   assert.equal(defaultTaskPrincipal({}), undefined);
 });

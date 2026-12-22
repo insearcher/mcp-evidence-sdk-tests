@@ -152,7 +152,7 @@ describe("checking a statement, steps 1, 2 and 4", () => {
   test("2. other arguments", () => {
     assert.equal(check(statement(observer, { args: { ticket_id: "4822", status: "closed" } }), keys).step, 2);
   });
-  test("4. what it says: a signed statement with a disposition revision 0.5 doesn't define is not evidence", () => {
+  test("4. what it says: a signed statement with a disposition revision 0.6 doesn't define is not evidence", () => {
     const st = observer.sign({ ...sdk.callStatement("c-1", ID, "server:t", "completed", 1, T, { argsDigest: sdk.argsDigest(ARGS) }),
       disposition: "outcome_unknown", effect_count: 0 }, { v: 2 });
     assert.equal(check(st, keys).reason, "unknown disposition outcome_unknown");

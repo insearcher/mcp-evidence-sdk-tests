@@ -1,6 +1,6 @@
 # amep-mcp-evidence: signed call statements for MCP tool calls
 
-The MCP extension `io.modelcontextprotocol/call-statements`, **revision 0.5**, on the MCP TypeScript SDK's extension API: `{ id, setup(ctx) }`, from typescript-sdk#2820. It's proposed in modelcontextprotocol/agents-ig#31 (`proposals/0000-amep-evidence-extension.md`).
+The MCP extension `io.modelcontextprotocol/call-statements`, **revision 0.6**, on the MCP TypeScript SDK's extension API: `{ id, setup(ctx) }`, from typescript-sdk#2820. It's proposed in modelcontextprotocol/agents-ig#31 (`proposals/0000-amep-evidence-extension.md`).
 
 **What it does:** for each tool call a client opts in for, a server that installs the extension signs one **call statement**. The statement says:
 - whether the call ran: `completed`, `not_executed` or `failed_after_effects`;
@@ -18,8 +18,8 @@ The server stores the statement before it returns the result, so a client whose 
 | Extension | `io.modelcontextprotocol/call-statements` |
 | Request `_meta` | `io.modelcontextprotocol/invocation-id` |
 | Result `_meta` | `io.modelcontextprotocol/call-statement` |
-| Server settings | `{ "revision": "0.5", "receiptRecovery": "amep-receipt://{invocation}", "keys": "https://…" }`. `receiptRecovery` is optional; there is no `callStatements` member. |
-| Client settings | `{ "revision": "0.5", "wantsReceipts": true }` |
+| Server settings | `{ "revision": "0.6", "receiptRecovery": "amep-receipt://{invocation}", "keys": "https://…" }`. `receiptRecovery` is optional; there is no `callStatements` member. |
+| Client settings | `{ "revision": "0.6", "wantsReceipts": true }` |
 
 **Protocol eras:**
 - **Protocol `2026-07-28` and later:** the server advertises its settings in `server/discover`. The client sends its settings on each request, in `_meta["io.modelcontextprotocol/clientCapabilities"]`, and those are authoritative for that request.
@@ -103,7 +103,7 @@ A statement that fails any step is not evidence, and the gateway records why in 
 
 **AMEP evaluation.** The reference `Gateway` also signs an AMEP invocation for each call and keeps the accepted statements as an AMEP 0.3 packet, so `gw.evaluate()` returns AMEP's verdict.
 - A statement whose arguments differ from those sent is not evidence of the outcome. It does go into the packet, because AMEP reads it as `violated` (I2): the call was changed in transit (vector `arguments-rewritten-in-transit`).
-- Revision 0.5 carries no per-effect receipts, so a `completed` call is `unresolved` (I7) in AMEP. The statement shows the call ran, not what it did.
+- Revision 0.6 carries no per-effect receipts, so a `completed` call is `unresolved` (I7) in AMEP. The statement shows the call ran, not what it did.
 - A verified `not_executed` statement is `preserved`. A `completed` statement with 0 effects says the call ran, so the invocation's declared effect, with no receipt, stays `unresolved` (I7).
 
 **Recovery.** After a lost response, the gateway reads the statement with `resources/read` at the server's `receiptRecovery` URI, with `{invocation}` replaced by the URL-encoded id. The resource body is `{"call_statement": {...}}`. The outcome is **not established** when the statement can't be recovered:
@@ -156,9 +156,14 @@ mcp.registerTool("update_ticket", { inputSchema }, async (input, ctx) => {
 
 Pass `complete` so the task store records the terminal status before the statement becomes recoverable: otherwise `resources/read` could return a completed statement while `tasks/get` still says working (found by Maxim Frolov's second run). A runner that starts the work later, after the handle came back, calls `runTask` the same way. Effects the handler recorded before handing back the task count in the task's statement. A thrown `NotExecuted` ends the task as `not_executed`. Any other throw, such as a failure or a cancellation whose effects aren't known, ends it with no statement, as for direct calls. If the server answers directly instead of creating a task, the call is signed like any direct call, without `task`.
 
-A repeat of an accepted invocation id returns the task handle, never the result. Without `taskStore`, that's the handle from creation time, so its `status` can be stale: a repeat after the task completed still says `working`, and the client learns the current status with `tasks/get`. Pass the Tasks extension's store as `taskStore` and the repeat carries the task's current `status`, `statusMessage` and `lastUpdatedAt`, read with `taskStore.get(taskId, { principal })`. If you set the Tasks extension's `principal` option, pass the same function as `taskPrincipal`. A task the store doesn't return, or a store that throws, leaves the creation-time handle. Either way the answer names the state it reports, in `_meta["io.modelcontextprotocol/snapshot"]` as `{ status, as_of }`: `as_of` is when the server recorded the creation-time handle, or when it read the store for this answer, so "working when created" is never read as "working now". Found in a later run by Maxim Frolov (agents-ig#31), where the repeat returned `working` and the next `tasks/get` showed `completed`; the handler still ran once (`test/tasks-sdk26.test.mjs`). Naming the state was Brandon's (Voicescape) pin.
+A repeat of an accepted invocation id returns the task handle, never the result. Without `taskStore`, that's the handle from creation time, so its `status` can be stale: a repeat after the task completed still says `working`, and the client learns the current status with `tasks/get`. Pass the Tasks extension's store as `taskStore` and the repeat carries the task's current `status`, `statusMessage` and `lastUpdatedAt`, read with `taskStore.get(taskId, { principal })`. If you set the Tasks extension's `principal` option, pass the same function as `taskPrincipal`. A task the store doesn't return, or a store that throws, leaves the creation-time handle. Either way the answer is marked as a replay, in `_meta["io.modelcontextprotocol/invocation-replay"]` as `{ replayed: true, status, as_of }`: `status` is the status the handle reports, and `as_of` is when the server recorded the creation-time handle, or when it read the store for this answer, so "working when created" is never read as "working now". The answer that creates the task carries no marker. A client should take no status as current beyond its `as_of`, and should read a repeat's answer without the marker, from a server written before revision 0.6, as a status of unknown age. Found in a later run by Maxim Frolov (agents-ig#31), where the repeat returned `working` and the next `tasks/get` showed `completed`; the handler still ran once (`test/tasks-sdk26.test.mjs`). Naming the state was Brandon's (Voicescape) pin.
 
 Found by Maxim Frolov running this extension on SDK 2.6.0 (agents-ig#31). The middleware didn't recognise the flat handle, so it signed `not_executed` on each creation response while the task was still working, and didn't deduplicate a repeated invocation id. `test/tasks-sdk26.test.mjs` reproduces that run.
+
+## Changes for revision 0.6
+
+- **Revision:** `revision` is `"0.6"`. The proposal folded its clarifications to revision 0.5 into the text and took a new number, because peers match the revision exactly. A 0.6 server and a 0.5 client don't negotiate statements, so the failure is no statements, never misread ones.
+- **Replay marker:** the answer to a repeat of an accepted invocation id carries `_meta["io.modelcontextprotocol/invocation-replay"]`, `{ replayed: true, status, as_of }`, in place of the earlier `snapshot` member, `{ status, as_of }`. The export `SNAPSHOT_KEY` is now `REPLAY_KEY`.
 
 ## Changes from revision 0.3 (package 0.1.0-alpha.1)
 

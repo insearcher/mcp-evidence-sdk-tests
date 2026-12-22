@@ -1,4 +1,4 @@
-// A reference gateway: the client half of `io.modelcontextprotocol/call-statements` (revision 0.5) on the MCP
+// A reference gateway: the client half of `io.modelcontextprotocol/call-statements` (revision 0.6) on the MCP
 // TypeScript SDK.
 //
 // For each tool call it signs an AMEP Invocation (what the agent declared it would do, under which mandate, with a

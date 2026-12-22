@@ -1,5 +1,5 @@
 // Two rules the TypeScript and Python implementations of the extension first disagreed on (clarifications to
-// revision 0.5):
+// revision 0.5, folded into revision 0.6):
 //
 // 1. A normal result with no effect recorded. `not_executed` is signed only when the server knows the tool did not
 //    run (a refusal before acting). `completed` with 0 is signed only when the server knows the tool has no effects:
