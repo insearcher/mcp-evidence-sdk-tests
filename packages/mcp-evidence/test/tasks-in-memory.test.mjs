@@ -1,4 +1,4 @@
-// Composition with Tasks, items 2 and 5, through the SDK on protocol 2026-07-28.
+// Composition with Tasks, items 2, 5 and 6, through the SDK on protocol 2026-07-28.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -88,7 +88,7 @@ async function counter(t) {
   await client.connect(a);
   assert.equal(client.getNegotiatedProtocolVersion(), version);
   const caps = client.getServerCapabilities().extensions;
-  assert.ok(caps[tasks.id] && caps[EXTENSION_ID].revision === "0.5");
+  assert.ok(caps[tasks.id] && caps[EXTENSION_ID].revision === "0.6");
   const uri = caps[EXTENSION_ID].receiptRecovery.replace("{invocation}", encodeURIComponent(invocation));
   const call = async () => {
     const out = await remote.callTool({
@@ -146,6 +146,9 @@ test("one retry while working returns the same task and executes the tool once",
   const first = await f.call();
   assert.equal((await f.get(first.taskId)).status, "working");
   const retry = await f.call();
+  const replay = retry._meta?.["io.modelcontextprotocol/invocation-replay"];
+  assert.equal(replay?.replayed, true);
+  assert.equal(replay?.status, "working");
   assert.equal(f.requests.length, 2);
   const [a, b] = f.requests;
   assert.notEqual(a.id, b.id);
