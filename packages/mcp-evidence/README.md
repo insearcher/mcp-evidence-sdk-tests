@@ -1,6 +1,6 @@
 # amep-mcp-evidence: signed call statements for MCP tool calls
 
-The MCP extension `io.modelcontextprotocol/call-statements`, **revision 0.5**, on the MCP TypeScript SDK's extension API: `{ id, setup(ctx) }`, from typescript-sdk#2820. It's proposed in modelcontextprotocol/agents-ig#31 (`proposals/0000-amep-evidence-extension.md`).
+The MCP extension `io.modelcontextprotocol/call-statements`, **revision 0.6**, on the MCP TypeScript SDK's extension API: `{ id, setup(ctx) }`, from typescript-sdk#2820. It's proposed in modelcontextprotocol/agents-ig#31 (`proposals/0000-amep-evidence-extension.md`).
 
 **What it does:** for each tool call a client opts in for, a server that installs the extension signs one **call statement**. The statement says:
 - whether the call ran: `completed`, `not_executed` or `failed_after_effects`;
@@ -18,8 +18,8 @@ The server stores the statement before it returns the result, so a client whose 
 | Extension | `io.modelcontextprotocol/call-statements` |
 | Request `_meta` | `io.modelcontextprotocol/invocation-id` |
 | Result `_meta` | `io.modelcontextprotocol/call-statement` |
-| Server settings | `{ "revision": "0.5", "receiptRecovery": "amep-receipt://{invocation}", "keys": "https://…" }`. `receiptRecovery` is optional; there is no `callStatements` member. |
-| Client settings | `{ "revision": "0.5", "wantsReceipts": true }` |
+| Server settings | `{ "revision": "0.6", "receiptRecovery": "amep-receipt://{invocation}", "keys": "https://…" }`. `receiptRecovery` is optional; there is no `callStatements` member. |
+| Client settings | `{ "revision": "0.6", "wantsReceipts": true }` |
 
 **Protocol eras:**
 - **Protocol `2026-07-28` and later:** the server advertises its settings in `server/discover`. The client sends its settings on each request, in `_meta["io.modelcontextprotocol/clientCapabilities"]`, and those are authoritative for that request.
@@ -95,15 +95,15 @@ if (supportsStatements(client)) {
 
 **Checking a statement.** `checkStatement` follows the proposal's four steps:
 1. `invocation` equals the id sent;
-2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent. A statement with `args_unbound: "non_ijson_number"` instead, for arguments that do hold a number outside I-JSON, leaves the binding not established (`argumentsBound: false`), never a mismatch. If the arguments sent hold no such number, the server received other arguments;
+2. `args_digest` equals the SHA-256 of the JCS form of the arguments sent. A statement with `args_unbound: "non_ijson_number"` instead, for arguments that hold numbers outside I-JSON at exactly the paths in `args_unbound_paths`, leaves the binding not established (`argumentsBound: false`, with `argsUnboundPaths`), never a mismatch. If the arguments sent hold no such number, or hold them at other paths, the server received other arguments;
 3. the key is in the set, declares the same `alg`, has `observer`, is not revoked, is inside its `nbf`–`exp` window at the statement's `t`, and the signature verifies;
-4. the disposition and count are well formed.
+4. the disposition and count are well formed, and `effects_basis` is present exactly for `completed` with 0, with a known value; otherwise the statement is malformed. The result carries it as `effectsBasis`, so a completed/0 outcome is never read without its source.
 
 A statement that fails any step is not evidence, and the gateway records why in `gw.rejected` and `gw.outcome(id)`.
 
 **AMEP evaluation.** The reference `Gateway` also signs an AMEP invocation for each call and keeps the accepted statements as an AMEP 0.3 packet, so `gw.evaluate()` returns AMEP's verdict.
 - A statement whose arguments differ from those sent is not evidence of the outcome. It does go into the packet, because AMEP reads it as `violated` (I2): the call was changed in transit (vector `arguments-rewritten-in-transit`).
-- Revision 0.5 carries no per-effect receipts, so a `completed` call is `unresolved` (I7) in AMEP. The statement shows the call ran, not what it did.
+- Revision 0.6 carries no per-effect receipts, so a `completed` call is `unresolved` (I7) in AMEP. The statement shows the call ran, not what it did.
 - A verified `not_executed` statement is `preserved`. A `completed` statement with 0 effects says the call ran, so the invocation's declared effect, with no receipt, stays `unresolved` (I7).
 
 **Recovery.** After a lost response, the gateway reads the statement with `resources/read` at the server's `receiptRecovery` URI, with `{invocation}` replaced by the URL-encoded id. The resource body is `{"call_statement": {...}}`. The outcome is **not established** when the statement can't be recovered:
@@ -117,15 +117,17 @@ Not established is never evidence that the call did not run, nor that it did.
 
 `not_executed` is signed only when the server knows the tool did not run. A tool that ran and forgot `recordEffect` must never get a signed claim that nothing ran (the same premature-closure class as the Tasks finding below).
 - **The tool threw `NotExecuted` before acting:** signed `not_executed`.
-- **A normal result with no effect recorded, from a tool the server knows has none:** signed `completed` with `effect_count` 0. The server knows it when the tool is registered with MCP's `readOnlyHint: true` annotation, or when the tool called `recordNoEffect()` during the call.
-- **A normal result with no effect recorded, and nothing known:** the tool may have acted without recording it. The outcome is unknown, so **no statement is signed or stored**.
+- **A normal result with no effect recorded, from a tool the server knows has none:** signed `completed` with `effect_count` 0. The statement says how the server knows, in `effects_basis`, inside the signature: `tool_affirmed` when the tool called `recordNoEffect()` during the call, else `declared_readonly` when it is registered with MCP's `readOnlyHint: true` annotation. Neither is proof that nothing happened; `ledger_observed`, an effect ledger independent of the tool, would be, and this package has none, so it never signs it. The gateway reports the basis as `effectsBasis` in `gw.outcome(id)`.
+- **A normal result with no effect recorded, and nothing known:** the tool may have acted without recording it. The outcome is unknown, so **no statement is signed or stored**, and the gateway grades the call unattested (`reason: "no statement returned: unattested"`), never `not_executed`.
 - **An error result with nothing recorded:** the same. The SDK turns a thrown tool error into an error result before middleware sees it, so the client finds the outcome not established.
 - **Effects recorded, then an error:** `failed_after_effects`, with the count.
 - **Effects recorded in a call that also called `recordNoEffect()`:** a tool bug. The effects are signed, and the `report` option (default `console.warn`) is told.
 
 ## Arguments with numbers outside I-JSON
 
-A number beyond ±(2^53 − 1), or one that isn't finite (`1e400`), canonicalizes differently across implementations (spec 12.1, "Number range"), so no digest over it can be shared. The extension never fails the call for it: the statement carries `args_unbound: "non_ijson_number"` instead of `args_digest`, and the gateway's own invocation leaves `args_digest` out too (`test/no-effects-and-numbers.test.mjs`).
+A number beyond ±(2^53 − 1), or one that isn't finite (`1e400`), canonicalizes differently across implementations (spec 12.1, "Number range"), so no digest over it can be shared. `1e400` is the worst case: JavaScript parses it to `Infinity`, and `JSON.stringify` writes that as `null`, so a careless pipeline changes its type, not only its precision. The extension never fails the call for it: the statement carries `args_unbound: "non_ijson_number"` instead of `args_digest`, with `args_unbound_paths`, the JSON Pointer (RFC 6901) of each such number, sorted by UTF-16 code units and never its value, and the gateway's own invocation leaves `args_digest` out too (`test/no-effects-and-numbers.test.mjs`).
+
+The gateway, holding the arguments it sent, accepts the unbound statement only when its own numbers outside I-JSON are at exactly those paths. A hop that moved one, or added one at a new path, fails step 2 as a rewrite. A third party holding only the statement can't verify that: for it, no binding was established, for a reason the signer asserts. `effects_basis`, `args_unbound_paths` and the unattested grade were suggested by Brandon (Voicescape) in review of the proposal.
 
 ## Calls run as tasks
 
@@ -136,8 +138,8 @@ The proposal's "Composition with Tasks" (agents-ig#31, clarification 3). The SDK
 With SDK 2.6.0, start the work inside the tool handler, as the SDK's Tasks example does, and complete the task with what `runTask` returns:
 
 ```js
-const evidence = amepEvidence({ observerKey, observedBy, keysUrl });
 const store = new InMemoryTaskStore();
+const evidence = amepEvidence({ observerKey, observedBy, keysUrl, taskStore: store });
 const tasks = new TasksExtension(store);
 const mcp = new McpServer(info, { extensions: [tasks, evidence] });
 
@@ -154,7 +156,14 @@ mcp.registerTool("update_ticket", { inputSchema }, async (input, ctx) => {
 
 Pass `complete` so the task store records the terminal status before the statement becomes recoverable: otherwise `resources/read` could return a completed statement while `tasks/get` still says working (found by Maxim Frolov's second run). A runner that starts the work later, after the handle came back, calls `runTask` the same way. Effects the handler recorded before handing back the task count in the task's statement. A thrown `NotExecuted` ends the task as `not_executed`. Any other throw, such as a failure or a cancellation whose effects aren't known, ends it with no statement, as for direct calls. If the server answers directly instead of creating a task, the call is signed like any direct call, without `task`.
 
+A repeat of an accepted invocation id returns the task handle, never the result. Without `taskStore`, that's the handle from creation time, so its `status` can be stale: a repeat after the task completed still says `working`, and the client learns the current status with `tasks/get`. Pass the Tasks extension's store as `taskStore` and the repeat carries the task's current `status`, `statusMessage` and `lastUpdatedAt`, read with `taskStore.get(taskId, { principal })`. If you set the Tasks extension's `principal` option, pass the same function as `taskPrincipal`. A task the store doesn't return, or a store that throws, leaves the creation-time handle. Either way the answer is marked as a replay, in `_meta["io.modelcontextprotocol/invocation-replay"]` as `{ replayed: true, status, as_of }`: `status` is the status the handle reports, and `as_of` is when the server recorded the creation-time handle, or when it read the store for this answer, so "working when created" is never read as "working now". The answer that creates the task carries no marker. A client should take no status as current beyond its `as_of`, and should read a repeat's answer without the marker, from a server written before revision 0.6, as a status of unknown age. Found in a later run by Maxim Frolov (agents-ig#31), where the repeat returned `working` and the next `tasks/get` showed `completed`; the handler still ran once (`test/tasks-sdk26.test.mjs`). Naming the state was Brandon's (Voicescape) pin.
+
 Found by Maxim Frolov running this extension on SDK 2.6.0 (agents-ig#31). The middleware didn't recognise the flat handle, so it signed `not_executed` on each creation response while the task was still working, and didn't deduplicate a repeated invocation id. `test/tasks-sdk26.test.mjs` reproduces that run.
+
+## Changes for revision 0.6
+
+- **Revision:** `revision` is `"0.6"`. The proposal folded its clarifications to revision 0.5 into the text and took a new number, because peers match the revision exactly. A 0.6 server and a 0.5 client don't negotiate statements, so the failure is no statements, never misread ones.
+- **Replay marker:** the answer to a repeat of an accepted invocation id carries `_meta["io.modelcontextprotocol/invocation-replay"]`, `{ replayed: true, status, as_of }`, in place of the earlier `snapshot` member, `{ status, as_of }`. The export `SNAPSHOT_KEY` is now `REPLAY_KEY`.
 
 ## Changes from revision 0.3 (package 0.1.0-alpha.1)
 
@@ -178,11 +187,11 @@ The prototype (`prototypes/mcp-amep-evidence-ts`) wrapped each tool handler, so 
 npm test
 ```
 
-There are 93 tests. They run real MCP sessions on both protocol eras (`initialize`, and `2026-07-28` with `server/discover`), over in-memory, HTTP and stdio transports. They cover:
+There are 104 tests. They run real MCP sessions on both protocol eras (`initialize`, and `2026-07-28` with `server/discover`), over in-memory, HTTP and stdio transports. They cover:
 - the key set and each step of checking a statement, including an ML-DSA-65 statement, which is not evidence;
 - recovery and the cases where it fails;
-- when a call with no effect recorded is signed (`readOnlyHint`, `recordNoEffect()`, a refusal, or nothing), and arguments holding a number outside I-JSON (`args_unbound`);
-- calls run as tasks: the statement at the terminal status, `task` inside the signature, recovery after the task, one task per invocation (including concurrent repeats), and a repeat with other arguments rejected (`test/tasks.test.mjs`, which drives the middleware directly, since the SDK runs no tasks itself);
+- when a call with no effect recorded is signed (`readOnlyHint`, `recordNoEffect()`, a refusal, or nothing) and its `effects_basis`, and arguments holding a number outside I-JSON (`args_unbound`, `args_unbound_paths`, and a rewrite that moves a big number);
+- calls run as tasks: the statement at the terminal status, `task` inside the signature, recovery after the task, one task per invocation (including concurrent repeats), a repeat after completion with and without `taskStore`, and a repeat with other arguments rejected (`test/tasks.test.mjs` and `test/tasks-sdk26.test.mjs`, which drive the middleware directly, since the SDK runs no tasks itself);
 - a cross-check of the verdicts against AMEP's Python verifier.
 
 Install `@modelcontextprotocol/server` and `@modelcontextprotocol/client` 2.5.0 or later first (peer dependencies).

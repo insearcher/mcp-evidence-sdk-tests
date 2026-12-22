@@ -1,4 +1,4 @@
-// A reference gateway: the client half of `io.modelcontextprotocol/call-statements` (revision 0.5) on the MCP
+// A reference gateway: the client half of `io.modelcontextprotocol/call-statements` (revision 0.6) on the MCP
 // TypeScript SDK.
 //
 // For each tool call it signs an AMEP Invocation (what the agent declared it would do, under which mandate, with a
@@ -11,7 +11,8 @@
 import { Key, keyset, sdk, sigOk, verifyPacket, parseStrict } from "@stafordtituss/amep";
 import { ed25519StrictOk } from "@stafordtituss/amep/core";
 import {
-  INVOCATION_ID_KEY, CALL_STATEMENT_KEY, DISPOSITIONS, NON_IJSON_NUMBER, hasNonIJsonNumber, newInvocationId, statementSettings,
+  INVOCATION_ID_KEY, CALL_STATEMENT_KEY, DISPOSITIONS, EFFECTS_BASES, NON_IJSON_NUMBER, hasNonIJsonNumber, isUnboundPaths,
+  newInvocationId, nonIJsonPaths, statementSettings,
 } from "./extension.mjs";
 import { ED25519, SUPPORTED_ALGS, keySetFromJwks } from "./keys.mjs";
 
@@ -37,13 +38,20 @@ const fail = (step, reason) => ({ evidence: false, step, reason });
 
 /**
  * Check a call statement in the proposal's four steps ("Checking a Statement"). Returns
- * `{ evidence: true, disposition, effectCount, argumentsBound }`, or `{ evidence: false, step, reason }` saying why it
- * is not evidence.
+ * `{ evidence: true, disposition, effectCount, argumentsBound, effectsBasis?, argsUnboundPaths? }`, or
+ * `{ evidence: false, step, reason }` saying why it is not evidence.
+ *
+ * `effectsBasis` is present exactly when the statement says `completed` with `effect_count` 0, and says how the server
+ * knows there were no effects. Only `ledger_observed` is proof that none happened: `declared_readonly` is the tool's
+ * `readOnlyHint` and `tool_affirmed` is the tool's own word, so report the basis with the outcome, never "no effects"
+ * alone. A completed/0 statement without a known `effects_basis`, or one carrying it with any other outcome, is
+ * malformed (step 4).
  *
  * `argumentsBound` is false when the statement carries `args_unbound: "non_ijson_number"` instead of `args_digest`
- * and the arguments this client sent do hold such a number: the binding to the arguments is not established, which
- * is never a mismatch. If the arguments sent hold no such number, the server received other arguments, so it fails
- * step 2 like a digest that differs.
+ * and the arguments this client sent hold numbers outside I-JSON at exactly the JSON Pointers the statement lists in
+ * `args_unbound_paths` (returned as `argsUnboundPaths`): the binding to the arguments is not established, which is
+ * never a mismatch. If the arguments sent hold no such number, or hold them at other paths, the server received other
+ * arguments, so it fails step 2 like a digest that differs. Only a checker holding the arguments sent can do this.
  *
  * @param {object} statement  the statement as received
  * @param {object} o
@@ -57,6 +65,8 @@ export function checkStatement(statement, { invocationId, args, argsDigest, keys
   if (!s || typeof s !== "object" || Array.isArray(s) || s.kind !== "call_statement" || !s.proof || typeof s.proof !== "object")
     return fail(0, "malformed statement");
   if ("args_unbound" in s && (s.args_unbound !== NON_IJSON_NUMBER || "args_digest" in s)) return fail(0, "malformed statement");
+  if (("args_unbound" in s) !== ("args_unbound_paths" in s) || ("args_unbound_paths" in s && !isUnboundPaths(s.args_unbound_paths)))
+    return fail(0, "malformed statement: args_unbound_paths must come with args_unbound, as sorted, distinct JSON Pointers");
   // 1. It is for this call.
   if (s.invocation !== invocationId) return fail(1, "bound to another invocation");
   // 2. It is for these arguments.
@@ -64,6 +74,10 @@ export function checkStatement(statement, { invocationId, args, argsDigest, keys
   let argumentsBound = true;
   if ("args_unbound" in s) {
     if (argsDigest !== undefined || !sentUnbound) return fail(2, "arguments differ from those sent (args_unbound)");
+    // The numbers outside I-JSON must be where the arguments sent hold them. A hop that rewrote the call and put a big
+    // number in a new place, to get an unbound statement instead of a differing digest, is caught here.
+    if (JSON.stringify(nonIJsonPaths(args ?? {})) !== JSON.stringify(s.args_unbound_paths))
+      return fail(2, "arguments differ from those sent (args_unbound_paths)");
     argumentsBound = false;
   } else if (sentUnbound || s.args_digest !== (argsDigest ?? sdk.argsDigest(args ?? {}))) {
     return fail(2, "arguments differ from those sent (args_digest)");
@@ -88,7 +102,13 @@ export function checkStatement(statement, { invocationId, args, argsDigest, keys
   if (!DISPOSITIONS.includes(s.disposition)) return fail(4, `unknown disposition ${s.disposition}`);
   if (!Number.isSafeInteger(s.effect_count) || s.effect_count < 0) return fail(4, "effect_count is not a non-negative integer");
   if (s.disposition === "not_executed" && s.effect_count !== 0) return fail(4, "not_executed with a non-zero effect_count");
-  return { evidence: true, disposition: s.disposition, effectCount: s.effect_count, argumentsBound };
+  const noEffects = s.disposition === "completed" && s.effect_count === 0;
+  if (noEffects && !EFFECTS_BASES.includes(s.effects_basis))
+    return fail(4, "malformed statement: completed with effect_count 0 needs effects_basis");
+  if (!noEffects && "effects_basis" in s) return fail(4, "malformed statement: effects_basis outside completed with effect_count 0");
+  return { evidence: true, disposition: s.disposition, effectCount: s.effect_count, argumentsBound,
+    ...(noEffects ? { effectsBasis: s.effects_basis } : {}),
+    ...(argumentsBound ? {} : { argsUnboundPaths: [...s.args_unbound_paths] }) };
 }
 
 export class Gateway {
@@ -151,7 +171,8 @@ export class Gateway {
       throw e;
     }
     const statement = result?._meta?.[CALL_STATEMENT_KEY];
-    if (statement === undefined) this.outcomes.set(id, { established: false, reason: "no statement returned" });
+    // No statement is "unattested": never "nothing happened", and never not_executed inferred from the silence.
+    if (statement === undefined) this.outcomes.set(id, { established: false, reason: "no statement returned: unattested" });
     else this.#accept(statement, id);
     return result;
   }
@@ -191,7 +212,8 @@ export class Gateway {
     if (check.evidence) {
       if (!this.statements.some(s => s.id === statement.id)) this.statements.push(statement);
       this.outcomes.set(invocationId, { established: true, disposition: check.disposition, effectCount: check.effectCount,
-        ...(check.argumentsBound ? {} : { argumentsBound: false }) });
+        ...(check.effectsBasis ? { effectsBasis: check.effectsBasis } : {}),
+        ...(check.argumentsBound ? {} : { argumentsBound: false, argsUnboundPaths: check.argsUnboundPaths }) });
       return true;
     }
     this.rejected.push({ statement, reason: check.reason });

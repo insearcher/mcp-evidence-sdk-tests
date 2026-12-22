@@ -1,4 +1,4 @@
-// The extension's key set (revision 0.5, "Key Set"): a JWK Set (RFC 7517 section 5) in which each key carries `kid`
+// The extension's key set (revision 0.6, "Key Set"): a JWK Set (RFC 7517 section 5) in which each key carries `kid`
 // and `alg`, plus three members the extension adds: `roles`, `nbf`/`exp` and `revoked`. Ed25519 keys are OKP keys
 // on the Ed25519 curve (RFC 8037), with `x` in base64url. AMEP's own key set (spec 12.4) carries the same members with
 // `x` in hex; converting between the two is a re-encoding.

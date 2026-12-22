@@ -1,4 +1,4 @@
-// The MCP extension `io.modelcontextprotocol/call-statements` (revision 0.5, modelcontextprotocol/agents-ig#31), on
+// The MCP extension `io.modelcontextprotocol/call-statements` (revision 0.6, modelcontextprotocol/agents-ig#31), on
 // the MCP TypeScript SDK's extension API (`{ id, setup(ctx) }`, typescript-sdk#2820).
 //
 // Server side: `amepEvidence(options)` is a server extension. Its setup advertises the extension with
@@ -8,18 +8,20 @@
 //   1. digests the arguments exactly as the client sent them (the raw request, before schema validation). Arguments
 //      holding a number outside I-JSON (beyond +/-(2^53 - 1), or not finite) can't be digested the same way by every
 //      implementation (AMEP spec 12.1, "Number range"): the statement then carries `args_unbound: "non_ijson_number"`
-//      instead of `args_digest`, and the call is never failed for it;
+//      instead of `args_digest`, with `args_unbound_paths`, the JSON Pointer of each such number (never its value),
+//      and the call is never failed for it;
 //   2. signs one call statement (AMEP spec 5.14): whether the call ran, how many effects it had, and that digest.
 //      "Nothing was executed" (not_executed) is signed only when the server knows the tool did not run: it refused
 //      before acting by throwing `NotExecuted`. A normal result with no effect recorded is `completed` with
-//      `effect_count` 0 only when the server knows the tool has no effects: the tool is registered with
-//      `readOnlyHint: true`, or it called `recordNoEffect()` during the call. Otherwise "nothing recorded" may mean
+//      `effect_count` 0 only when the server knows the tool has no effects, and `effects_basis` says how it knows:
+//      `tool_affirmed` when the tool called `recordNoEffect()` during the call, else `declared_readonly` when it is
+//      registered with `readOnlyHint: true`. Neither is proof that nothing happened. Otherwise "nothing recorded" may mean
 //      "forgot to record", so the outcome is unknown and no statement is signed, as for an error result with nothing
 //      recorded (the SDK turns thrown errors into error results before middleware sees them);
 //   3. stores the statement before the result is returned, so a client whose response was lost can fetch it with
 //      resources/read at the advertised `receiptRecovery` URI;
 //   4. returns it in the result's `_meta` under `io.modelcontextprotocol/call-statement`.
-// It does so only when the client advertised revision 0.5 with `wantsReceipts: true`, and the request carries an
+// It does so only when the client advertised revision 0.6 with `wantsReceipts: true`, and the request carries an
 // invocation id under `io.modelcontextprotocol/invocation-id`.
 //
 // Calls run as tasks (proposal, "Composition with Tasks"). A response that hands back a task (SDK 2.6's flat
@@ -35,7 +37,7 @@
 // and `supportsStatements()` let a client discover, before calling any tool, whether a server signs call statements.
 //
 // The revision 0.3 names (`io.github.stafordtituss/amep-evidence` and its `amep-*` `_meta` keys) are not accepted:
-// whether to accept them during a transition is Open Question 4 of the proposal, and revision 0.5 doesn't require it.
+// whether to accept them during a transition is Open Question 4 of the proposal, and revision 0.6 doesn't require it.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { ProtocolError, ProtocolErrorCode, ResourceTemplate } from "@modelcontextprotocol/server";
@@ -45,10 +47,10 @@ export const EXTENSION_ID = "io.modelcontextprotocol/call-statements";
 export const INVOCATION_ID_KEY = "io.modelcontextprotocol/invocation-id";
 export const CALL_STATEMENT_KEY = "io.modelcontextprotocol/call-statement";
 export const CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities";
-export const REVISION = "0.5";
+export const REVISION = "0.6";
 export const RECOVERY_SCHEME = "amep-receipt";
 export const RECOVERY_TEMPLATE = `${RECOVERY_SCHEME}://{invocation}`;
-/** The dispositions a revision 0.5 server may sign. */
+/** The dispositions a revision 0.6 server may sign. */
 export const DISPOSITIONS = ["completed", "not_executed", "failed_after_effects"];
 
 const MAX_ID_LENGTH = 256;
@@ -66,7 +68,7 @@ const recording = new AsyncLocalStorage();
 /**
  * Called by a tool to report an effect it actually executed, as it executes it. The statement counts these
  * (`effect_count`). The arguments describe the effect as an AMEP effect (spec 5.9) and are checked as one; revision
- * 0.5 carries only the count, and per-effect receipts are a later piece of the proposal. Outside a call that asked for
+ * 0.6 carries only the count, and per-effect receipts are a later piece of the proposal. Outside a call that asked for
  * a statement it does nothing.
  */
 export function recordEffect(action, resource, effect, { released = [], reversible, accessed, recipient, value } = {}) {
@@ -101,9 +103,56 @@ export function hasNonIJsonNumber(v) {
   return (Array.isArray(v) ? v : Object.values(v)).some(hasNonIJsonNumber);
 }
 
-/** How a statement binds a call's arguments: `{ argsDigest }`, or `{ argsUnbound }` when no digest can be shared. */
-export const argsBinding = args =>
-  hasNonIJsonNumber(args ?? {}) ? { argsUnbound: NON_IJSON_NUMBER } : { argsDigest: sdk.argsDigest(args ?? {}) };
+/** One reference token of a JSON Pointer (RFC 6901): "~" is written "~0" and "/" is written "~1". */
+const pointerToken = k => String(k).replaceAll("~", "~0").replaceAll("/", "~1");
+
+/** Sorts strings by UTF-16 code units, as JCS sorts member names: every implementation gets the same order. */
+export const byCodeUnits = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * `args_unbound_paths`: the JSON Pointers (RFC 6901) of every number outside I-JSON in a parsed JSON value, sorted by
+ * UTF-16 code units and never the numbers themselves. Member names are used exactly as they arrived, never normalized,
+ * so the caller can recompute the same paths from the arguments it sent. `{ n: 2 ** 60, a: [1, 1e400] }` gives
+ * `["/a/1", "/n"]`.
+ */
+export function nonIJsonPaths(v, at = "", out = []) {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v) || Math.abs(v) > Number.MAX_SAFE_INTEGER) out.push(at);
+  } else if (Array.isArray(v)) {
+    v.forEach((x, i) => nonIJsonPaths(x, `${at}/${i}`, out));
+  } else if (v !== null && typeof v === "object") {
+    for (const [k, x] of Object.entries(v)) nonIJsonPaths(x, `${at}/${pointerToken(k)}`, out);
+  }
+  return at === "" ? out.sort(byCodeUnits) : out;
+}
+
+/** True for a JSON Pointer (RFC 6901) to a member or element: "" or "/"-separated tokens, "~" only as "~0" or "~1". */
+export const isJsonPointer = p => typeof p === "string" && /^(?:\/(?:[^~/]|~[01])*)*$/u.test(p);
+
+/**
+ * True for a well-formed `args_unbound_paths`: a non-empty array of distinct JSON Pointers to members or elements
+ * (never the root, which is the arguments object), sorted by UTF-16 code units.
+ */
+export const isUnboundPaths = v => Array.isArray(v) && v.length > 0 &&
+  v.every((p, i) => isJsonPointer(p) && p !== "" && (i === 0 || byCodeUnits(v[i - 1], p) < 0));
+
+/**
+ * How a statement binds a call's arguments: `{ argsDigest }`, or `{ argsUnbound, argsUnboundPaths }` when no digest
+ * can be shared, with the JSON Pointer of each number outside I-JSON.
+ */
+export function argsBinding(args) {
+  const paths = nonIJsonPaths(args ?? {});
+  return paths.length ? { argsUnbound: NON_IJSON_NUMBER, argsUnboundPaths: paths } : { argsDigest: sdk.argsDigest(args ?? {}) };
+}
+
+/**
+ * `effects_basis`, on a statement that says `completed` with `effect_count` 0: how the server knows there were no
+ * effects. Only `ledger_observed` is proof that none happened; the other two are claims by the server or the tool.
+ *   declared_readonly  the tool is registered with MCP's `readOnlyHint: true`: a declaration, made at registration
+ *   tool_affirmed      the tool affirmed during the call that it had none (`recordNoEffect()`): the tool's own word
+ *   ledger_observed    an effect ledger independent of the tool observed none (this implementation never signs it)
+ */
+export const EFFECTS_BASES = ["declared_readonly", "tool_affirmed", "ledger_observed"];
 
 /** A call in progress. `readOnly`: the tool is registered with `readOnlyHint: true`. */
 const newCall = (tool, readOnly, extra = {}) => ({ tool, readOnly, effects: [], refused: false, noEffect: false, ...extra });
@@ -113,8 +162,10 @@ const newCall = (tool, readOnly, extra = {}) => ({ tool, readOnly, effects: [], 
  * - Effects recorded: `completed`, or `failed_after_effects` for an error result, with their count.
  * - Nothing recorded and the tool refused before acting (`NotExecuted`): `not_executed`. Only a refusal is signed
  *   as "nothing ran": a tool that ran and forgot `recordEffect` must never get a signed claim that nothing ran.
- * - Nothing recorded, a normal result, and the server knows the tool has no effects (`readOnlyHint: true`, or
- *   `recordNoEffect()` during the call): `completed` with 0.
+ * - Nothing recorded, a normal result, and the server knows the tool has no effects: `completed` with 0, and
+ *   `effectsBasis` says how it knows. `tool_affirmed` when the tool called `recordNoEffect()` during the call (its
+ *   own word, about this call), else `declared_readonly` when it is registered with `readOnlyHint: true` (a hint,
+ *   given at registration). This implementation has no independent effect ledger, so it never says `ledger_observed`.
  * - Anything else (an error result, or a normal result with no such knowledge): unknown.
  */
 export function dispositionOf(call, result) {
@@ -122,7 +173,8 @@ export function dispositionOf(call, result) {
   const failed = result?.isError === true;
   if (count > 0) return { disposition: failed ? "failed_after_effects" : "completed", effectCount: count };
   if (call.refused) return { disposition: "not_executed", effectCount: 0 };
-  if (!failed && (call.readOnly || call.noEffect)) return { disposition: "completed", effectCount: 0 };
+  if (!failed && call.noEffect) return { disposition: "completed", effectCount: 0, effectsBasis: "tool_affirmed" };
+  if (!failed && call.readOnly) return { disposition: "completed", effectCount: 0, effectsBasis: "declared_readonly" };
   return undefined;
 }
 
@@ -180,6 +232,52 @@ export function taskIdOf(result) {
   return undefined;
 }
 
+/** The default task principal, as the SDK's `TasksExtension` reads it: the OAuth client id, with the token subject. */
+export function defaultTaskPrincipal(requestCtx) {
+  const authInfo = requestCtx?.http?.authInfo;
+  if (authInfo === undefined) return undefined;
+  const subject = authInfo.extra?.sub;
+  return typeof subject === "string" || typeof subject === "number" ? JSON.stringify([authInfo.clientId, subject]) : authInfo.clientId;
+}
+
+/**
+ * The `_meta` member that marks the answer to a repeat of an accepted invocation id as a replay, and names the state
+ * it reports: `{ replayed: true, status, as_of }` (proposal, Composition with Tasks, item 6).
+ */
+export const REPLAY_KEY = "io.modelcontextprotocol/invocation-replay";
+
+/**
+ * The task handle a repeat of an accepted invocation id returns (proposal, Composition with Tasks, items 5 and 6),
+ * marked as a replay in `_meta[REPLAY_KEY]`: `{ replayed: true, status, as_of }`, where `as_of` is when that status
+ * was read, so "working when the task was created" is never read as "working now". Without a task store this is the handle from
+ * creation time, and `as_of` is `recordedAt`, when the server recorded it; the client learns the current status with
+ * `tasks/get`. With one, the handle takes the task's current `status`, `statusMessage` and `lastUpdatedAt` from
+ * `taskStore.get(taskId, access)`, and `as_of` is the time of that read. A task the store doesn't return (unknown,
+ * expired, another principal), or a store that throws, leaves the creation-time handle. Only the status is refreshed:
+ * a completed task's result, and its statement, still come from `tasks/get`.
+ */
+export async function currentTaskHandle(handle, { taskStore, access, recordedAt, now = () => new Date().toISOString() } = {}) {
+  const taskId = taskIdOf(handle);
+  if (taskId === undefined) return handle;
+  const nested = handle.resultType !== "task";
+  const named = (h, status, asOf) => ({ ...h, _meta: { ...(h._meta ?? {}), [REPLAY_KEY]: { replayed: true, status, as_of: asOf } } });
+  const asRecorded = () => {
+    const t = nested ? handle.task : handle;
+    return named(handle, t.status, recordedAt ?? t.lastUpdatedAt ?? t.createdAt);
+  };
+  if (!taskStore) return asRecorded();
+  let task;
+  try { task = await taskStore.get(taskId, access); } catch { return asRecorded(); }
+  if (!task || typeof task.status !== "string" || (task.taskId !== undefined && task.taskId !== taskId)) return asRecorded();
+  const asOf = now();
+  const refresh = old => {
+    const { statusMessage: _, ...rest } = old;
+    return { ...rest, status: task.status, ...(typeof task.statusMessage === "string" ? { statusMessage: task.statusMessage } : {}),
+      ...(typeof task.lastUpdatedAt === "string" ? { lastUpdatedAt: task.lastUpdatedAt } : {}) };
+  };
+  return named(nested ? { ...handle, task: refresh(handle.task) } : refresh(handle), task.status, asOf);
+}
+
 /**
  * True when the server may answer this call with a task: the request declared the Tasks extension in its per-request
  * capabilities (protocol 2026-07-28, SDK 2.6), or carried an earlier draft's `params.task`. The server decides whether
@@ -209,9 +307,15 @@ const wantsStatements = s => !!(s && typeof s === "object" && s.revision === REV
  * @param {object} [o.store]     statement store with async put(id, statement) / get(id); in memory by default
  * @param {(message: string, detail: object) => void} [o.report] told about tool bugs, such as effects recorded in a
  *   call that also affirmed it had none (default: console.warn)
+ * @param {{ get(taskId: string, access?: { principal?: string }): Promise<object | undefined> }} [o.taskStore] the
+ *   Tasks extension's store (SDK 2.6: `TaskStore`, or `tasks.store`). When given, a repeat of an accepted invocation
+ *   id returns the task's current status instead of the one it had at creation, and names it (see `currentTaskHandle`).
+ * @param {(requestCtx: object) => string | undefined} [o.taskPrincipal] the principal for `taskStore.get`; pass the
+ *   same function as the Tasks extension's `principal` option (default: the SDK's default, `defaultTaskPrincipal`)
  */
 export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery = true, store = new MemoryStatementStore(),
-  report = (message, detail) => console.warn(`call-statements: ${message}`, detail) }) {
+  report = (message, detail) => console.warn(`call-statements: ${message}`, detail), taskStore,
+  taskPrincipal = defaultTaskPrincipal }) {
   if (!observerKey?.roles?.includes("observer")) throw new Error("observerKey must hold the observer role");
   if (typeof observerKey.publicEntry !== "function" || observerKey.publicEntry().alg !== "Ed25519")
     throw new Error("observerKey must be an Ed25519 key: this implementation signs with Ed25519 only");
@@ -229,7 +333,11 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
     if (!outcome) return undefined;   // unknown outcome: no statement signed, none stored (proposal, requirement 2)
     const body = sdk.callStatement(`${observedBy}:c-${++counter}`, invocationId, observedBy,
       outcome.disposition, outcome.effectCount, Math.floor(Date.now() / 1000), { argsDigest: binding.argsDigest });
-    if (binding.argsUnbound !== undefined) body.args_unbound = binding.argsUnbound;
+    if (binding.argsUnbound !== undefined) {
+      body.args_unbound = binding.argsUnbound;
+      body.args_unbound_paths = [...binding.argsUnboundPaths];
+    }
+    if (outcome.effectsBasis !== undefined) body.effects_basis = outcome.effectsBasis;   // inside the signature
     if (taskId !== undefined) body.task = taskId;   // inside the signature: a statement for one task can't serve another
     const statement = observerKey.sign(body, { v: 2 });
     if (persist) await store.put(invocationId, statement);   // persisted before the result leaves the server
@@ -339,12 +447,18 @@ export function amepEvidence({ observerKey, observedBy, keysUrl, receiptRecovery
             if (prior.sameArgs !== sameArgs)
               throw new ProtocolError(ProtocolErrorCode.InvalidParams, "this invocation id was already accepted with different arguments");
             const earlier = await prior.response.catch(() => undefined);
-            if (taskIdOf(earlier) !== undefined) return earlier;   // the existing task, never a second one
+            // The existing task, never a second one, naming the state it reports: its current status when the task
+            // store is at hand, otherwise the one it had when it was created.
+            if (taskIdOf(earlier) !== undefined)
+              return currentTaskHandle(earlier, { taskStore, access: { principal: taskPrincipal(requestCtx) }, recordedAt: prior.recordedAt });
             // The earlier call ran directly, so no task exists: run this one as a direct call, below.
           } else {
             const call = newCall(tool, readOnly(tool), { invocationId, binding });
-            const response = Promise.resolve(recording.run(call, () => next(request, requestCtx)));
-            accepted.set(invocationId, { sameArgs, response });   // set before awaiting, so concurrent repeats wait for it
+            const entry = { sameArgs };
+            // `recordedAt`: when the task's handle came back, the time a repeat's creation-time handle reports.
+            const response = entry.response = Promise.resolve(recording.run(call, () => next(request, requestCtx)))
+              .then(r => { entry.recordedAt = new Date().toISOString(); return r; });
+            accepted.set(invocationId, entry);   // set before awaiting, so concurrent repeats wait for it
             let result;
             try { result = await response; } catch (e) { accepted.delete(invocationId); throw e; }
             const taskId = taskIdOf(result);
@@ -381,7 +495,7 @@ export function statementSettings(client) {
 }
 
 /**
- * Discovery and filtering: true when a connected server advertises revision 0.5 with an HTTPS key set. A server that
+ * Discovery and filtering: true when a connected server advertises revision 0.6 with an HTTPS key set. A server that
  * advertises a revision this client doesn't know is treated as not supporting the extension.
  */
 export function supportsStatements(client) {
